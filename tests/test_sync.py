@@ -644,7 +644,7 @@ def test_zotero_api_failure_falls_back_to_pdf_filename(tmp_path: Path) -> None:
     def boom(req, timeout=15.0):
         raise urllib.error.HTTPError(req.full_url, 503, "Unavailable", {}, None)
 
-    client = ZoteroClient(ZoteroConfig(api_key="fake-key", user_id="777"))
+    client = ZoteroClient(ZoteroConfig(api_key="fake-key", user_id="777"), sleep_fn=lambda _: None)
 
     try:
         _chmod_tree(source, 0o555, 0o444)

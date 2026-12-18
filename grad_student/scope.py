@@ -2,6 +2,7 @@
 
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -49,7 +50,7 @@ def load_scope(path=None):
 def prefix_predicate(prefixes):
     conditions, params = [], []
     for prefix in prefixes:
-        prefix = prefix.rstrip("/")
+        prefix = unicodedata.normalize("NFC", prefix.rstrip("/"))
         if not prefix:
             raise ValueError("Collection prefixes must be nonempty.")
         conditions.append("(c.collection_path = ? OR instr(c.collection_path, ?) = 1)")

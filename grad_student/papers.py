@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .db import open_db, utc_now
 from .safety import file_size_and_sha256, resolve_output_path
-from .zotero_api import ZoteroAPIError
+from .zotero_api import ZoteroAPIError, format_creators
 
 
 def refresh_collections(client, entries, err):
@@ -18,7 +18,24 @@ def refresh_collections(client, entries, err):
         return
     try:
         client.prefetch_attachments(sorted(item_keys))
-        memberships = {key: client.attachment_collection_keys(key) for key in item_keys}
+        items = {key: client.attachment_item_data(key) for key in item_keys}
+        memberships = {}
+        for key, item in items.items():
+            keys = item.get("collections") if item is not None else None
+            memberships[key] = (
+                set(keys) if isinstance(keys, list) and all(isinstance(k, str) for k in keys)
+                else None
+            )
+        for key, entry in primaries.items():
+            zotero = entry.get("zotero")
+            item = items[key]
+            if (
+                isinstance(zotero, dict) and "sort_creators" not in zotero
+                and item is not None and isinstance(item.get("creators"), list)
+            ):
+                entry["zotero"] = {
+                    **zotero, "sort_creators": format_creators(item["creators"], surname_first=True)
+                }
         collection_keys = set().union(*(keys for keys in memberships.values() if keys))
         paths = client.collection_paths(collection_keys)
     except ZoteroAPIError:
@@ -27,10 +44,12 @@ def refresh_collections(client, entries, err):
 
     unresolved = 0
     for key, entry in primaries.items():
-        keys = memberships[key]
-        if keys is not None:
-            keys = keys.union(*(memberships[alias] or set() for alias in entry.get("aliases", ())))
-        if keys is None or not keys <= paths.keys():
+        key_sets = [memberships[item] for item in (key, *entry.get("aliases", ()))]
+        if any(keys is None for keys in key_sets):
+            unresolved += 1
+            continue
+        keys = set().union(*key_sets)
+        if not keys <= paths.keys():
             unresolved += 1
             continue
         entry["collections"] = {collection: paths[collection] for collection in sorted(keys)}

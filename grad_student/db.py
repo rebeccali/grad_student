@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS passages (
 );
 CREATE TABLE IF NOT EXISTS index_runs (
     paper_id TEXT PRIMARY KEY NOT NULL REFERENCES papers ON DELETE CASCADE,
-    extraction_finished_at TEXT NOT NULL
+    source_digest TEXT NOT NULL
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS passages_fts USING fts5(
     text, content='passages', content_rowid='passage_id', tokenize='porter unicode61'
@@ -103,6 +103,8 @@ def utc_now():
 def open_db(path, *, create=False):
     """Open an existing database, or initialize a new one for sync."""
     path = path.expanduser().resolve()
+    if create:
+        path.parent.mkdir(parents=True, exist_ok=True)
     mode = "rwc" if create else "rw"
     db = sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=10)
     try:

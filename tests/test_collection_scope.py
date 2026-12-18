@@ -1,12 +1,13 @@
 """Test collection path refresh and filters using invented data."""
 
+import io
 import json
 from urllib.parse import parse_qs, urlsplit
 
 from grad_student.db import open_db
 from grad_student.search import scoped_count, search
 from grad_student.scope import Scope, load_scope
-from grad_student.zotero_api import ZoteroClient, ZoteroConfig
+from grad_student.zotero_api import ZoteroAPIError, ZoteroClient, ZoteroConfig
 from grad_student.papers import refresh_collections, write_papers
 
 from test_search_pipeline import run_command
@@ -18,7 +19,10 @@ def test_sync_resolves_parent_collection_paths(tmp_path, monkeypatch):
     child_key, root_key = "QRST2345", "LMNO4567"
     items = {
         attachment_key: {"key": attachment_key, "data": {"parentItem": parent_key}},
-        parent_key: {"key": parent_key, "data": {"collections": [child_key]}},
+        parent_key: {"key": parent_key, "data": {
+            "collections": [child_key],
+            "creators": [{"firstName": "Ari", "lastName": "Gravelwing"}],
+        }},
     }
     collections = [
         {"key": root_key, "data": {"name": "Weather", "parentCollection": False}},
@@ -39,6 +43,7 @@ def test_sync_resolves_parent_collection_paths(tmp_path, monkeypatch):
 
     entries = {attachment_key: {
         "kind": "pdf", "output_path": "Example.pdf", "output_sha256": "a" * 64,
+        "zotero": {"creators": ["Ari Gravelwing"]},
     }}
     dest = tmp_path / "papers"
     db_path = tmp_path / "grad_student.db"
@@ -50,6 +55,7 @@ def test_sync_resolves_parent_collection_paths(tmp_path, monkeypatch):
         assert db.execute("SELECT collection_key, collection_path FROM paper_collections").fetchone()[:] == (
             child_key, "Weather/Clouds",
         )
+        assert json.loads(db.execute("SELECT authors FROM papers").fetchone()[0]) == ["Gravelwing, Ari"]
     items[parent_key]["data"]["collections"] = []
     refresh_collections(client, entries, err=None)
     write_papers(db_path, dest, entries)
@@ -95,9 +101,42 @@ def test_search_scope_and_cli_overrides(tmp_path, monkeypatch):
     assert hits("--all", "--collection", "Weather") == (2, {"both", "excluded"})
     assert hits("--all") == (4, {"excluded", "other", "both", "unfiled"})
 
+    config.write_text("include_unfiled = false\ninclude_unfiled = true\n", encoding="utf-8")
+    code, out, err = run_command(db_path, "search", "transect", "--json")
+    assert code == 2 and not out and "Duplicate setting" in err
+
     assert load_scope(tmp_path / "missing.toml") == Scope()
     predicate, params = Scope(exclude_collections=("Weather",)).predicate()
     with open_db(db_path) as db:
         assert scoped_count(db, predicate, params) == 3
         results = search(db, "transect", predicate=predicate, params=params)
         assert {item["paper_id"] for item in results} == {"other", "both", "unfiled"}
+
+
+def test_alias_refresh_keeps_cached_membership_on_lookup_failure(monkeypatch):
+    client = ZoteroClient(ZoteroConfig("example", "1"))
+    primary, alias, collection = "ABCD1234", "WXYZ6789", "QRST2345"
+    entry = {"kind": "pdf", "aliases": [alias]}
+    items = {primary: {"collections": []}, alias: {"collections": [collection]}}
+    monkeypatch.setattr(client, "prefetch_attachments", lambda _: None)
+    monkeypatch.setattr(client, "attachment_item_data", items.get)
+    monkeypatch.setattr(client, "_request_json", lambda _: [
+        {"key": collection, "data": {"name": "Glace\u0301"}},
+    ])
+    err = io.StringIO()
+    refresh_collections(client, {primary: entry}, err)
+    assert entry["collections"] == {collection: "Glacé"}
+    assert Scope(exclude_collections=("Glace\u0301",)).predicate()[1] == ["Glacé", "Glacé/"]
+
+    del items[alias]
+    refresh_collections(client, {primary: entry}, err)
+    assert entry["collections"] == {collection: "Glacé"}
+    assert "unavailable for 1 papers" in err.getvalue()
+
+    def unavailable(_):
+        raise ZoteroAPIError("Example transient failure")
+
+    monkeypatch.setattr(client, "prefetch_attachments", unavailable)
+    refresh_collections(client, {primary: entry}, err)
+    assert entry["collections"] == {collection: "Glacé"}
+    assert "Keeping cached memberships" in err.getvalue()
