@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TextIO, Tuple
 
+from .bibtex import load_attachment_citekeys
 from .pdf_metadata import (
     MetadataWriteError,
     PaperMetadata,
@@ -84,6 +85,9 @@ class SyncReport:
     duplicates: int = 0
     non_pdf_zips: int = 0
     errors: int = 0
+    papers_total: int = 0
+    papers_with_citekey: int = 0
+    papers_without_citekey: int = 0
     actions: List[str] = field(default_factory=list)
     error_messages: List[str] = field(default_factory=list)
     held_back: List[str] = field(default_factory=list)
@@ -99,6 +103,7 @@ class SyncReport:
             f"  removed: {self.removed}",
             f"  duplicates: {self.duplicates}",
             f"  non-PDF zips: {self.non_pdf_zips}",
+            f"  citekeys: {self.papers_with_citekey} of {self.papers_total} papers ({self.papers_without_citekey} without)",
             f"  errors: {self.errors}",
         ]
         if self.held_back:
@@ -109,6 +114,11 @@ class SyncReport:
 def default_state_path(dest: Path) -> Path:
     """Return the default state path for *dest* (e.g. ~/reading/.grad_student/sync-state.json)."""
     return dest.parent / ".grad_student" / "sync-state.json"
+
+
+def default_bib_path(dest: Path) -> Path:
+    """Return the default Better BibTeX .bib path for *dest* (e.g. ~/reading/zotero_lib.bib)."""
+    return dest.parent / "zotero_lib.bib"
 
 
 def decode_zip_filename(info: zipfile.ZipInfo) -> DecodedZipFilename:
@@ -515,6 +525,7 @@ def _assign_unique_series(
             authors=list(c.base_meta.authors),
             year=c.base_meta.year,
             series=chosen,
+            citekey=c.base_meta.citekey,
         )
     return resolved
 
@@ -525,7 +536,56 @@ def _metadata_matches_entry(entry: Dict[str, Any], meta: PaperMetadata) -> bool:
         and entry.get("series") == meta.effective_series
         and list(entry.get("authors") or []) == list(meta.authors)
         and (entry.get("year") or None) == (meta.year or None)
+        and (entry.get("citekey") or None) == (meta.citekey or None)
     )
+
+
+def _direct_key_citekey(
+    key: str,
+    bib_citekeys: Optional[Dict[str, str]],
+    zotero_meta: Optional[ZoteroMetadata] = None,
+    entry_dict: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    if bib_citekeys is not None:
+        bib_val = bib_citekeys.get(key) or bib_citekeys.get(key.upper())
+        if bib_val:
+            return bib_val
+    if zotero_meta is not None and zotero_meta.citekey:
+        return zotero_meta.citekey
+    if entry_dict is not None:
+        zot = entry_dict.get("zotero")
+        if isinstance(zot, dict) and zot.get("citekey"):
+            return str(zot["citekey"])
+        if bib_citekeys is None and entry_dict.get("citekey"):
+            return str(entry_dict["citekey"])
+    return None
+
+
+def _resolve_group_citekey(
+    canonical_key: str,
+    alias_keys: List[str],
+    bib_citekeys: Optional[Dict[str, str]],
+    entries_by_key: Dict[str, Dict[str, Any]],
+    canonical_zotero_meta: Optional[ZoteroMetadata] = None,
+    canonical_entry: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    direct = _direct_key_citekey(
+        canonical_key,
+        bib_citekeys,
+        zotero_meta=canonical_zotero_meta,
+        entry_dict=canonical_entry,
+    )
+    if direct:
+        return direct
+    for alias_key in sorted(alias_keys):
+        alias_direct = _direct_key_citekey(
+            alias_key,
+            bib_citekeys,
+            entry_dict=entries_by_key.get(alias_key),
+        )
+        if alias_direct:
+            return alias_direct
+    return None
 
 
 def sync_library(
@@ -535,6 +595,7 @@ def sync_library(
     dry_run: bool = False,
     allow_mass_delete: bool = False,
     zotero_client: Optional[ZoteroClient] = None,
+    bib_path: Optional[Path] = None,
     out: Optional[TextIO] = None,
     err: Optional[TextIO] = None,
 ) -> SyncReport:
@@ -546,6 +607,16 @@ def sync_library(
     # Always enforce source read-only safety first (even on dry-run).
     assert_source_read_only(source, dest=dest)
     assert_source_read_only(source, dest=resolved_state_path.parent)
+
+    bib_citekeys: Optional[Dict[str, str]] = None
+    if bib_path is not None:
+        if not bib_path.is_file():
+            raise FileNotFoundError(f"BibTeX file not found: {bib_path}")
+        bib_citekeys = load_attachment_citekeys(bib_path)
+    else:
+        candidate_bib = default_bib_path(dest)
+        if candidate_bib.is_file():
+            bib_citekeys = load_attachment_citekeys(candidate_bib)
 
     pikepdf_available = is_pikepdf_available()
     warned_no_pikepdf = False
@@ -660,6 +731,7 @@ def sync_library(
     # 2a. Read prop hashes and fast-skip unchanged non-PDF and canonical PDF entries.
     prop_infos: Dict[str, PropInfo] = {}
     deferred_duplicates: List[str] = []
+    fast_skipped_keys: List[str] = []
     to_process: List[str] = []
 
     for key in current_keys:
@@ -711,6 +783,7 @@ def sync_library(
                 ):
                     report.skipped += 1
                     new_entries[key] = dict(old_entry)
+                    fast_skipped_keys.append(key)
                     _reserve_existing_pdf(key, old_entry)
                     continue
 
@@ -898,6 +971,98 @@ def sync_library(
             candidate.decoded_filename.decoded, zotero_meta
         )
 
+    # 3c. Resolve citekeys across canonical papers and their duplicate aliases.
+    pre_aliases_by_canonical: Dict[str, List[str]] = defaultdict(list)
+    for dup_key, entry in new_entries.items():
+        if entry.get("kind") == "duplicate":
+            canon_key = str(entry.get("alias_of") or "")
+            if canon_key:
+                pre_aliases_by_canonical[canon_key].append(dup_key)
+
+    for candidate in candidates:
+        old_entry = candidate.old_entry
+        cached_entry = (
+            old_entry
+            if (old_entry and old_entry.get("prop_hash") == candidate.prop_info.prop_hash)
+            else None
+        )
+        resolved_citekey = _resolve_group_citekey(
+            candidate.key,
+            pre_aliases_by_canonical.get(candidate.key, []),
+            bib_citekeys,
+            new_entries,
+            canonical_zotero_meta=candidate.zotero_meta,
+            canonical_entry=cached_entry,
+        )
+        candidate.base_meta = resolve_paper_metadata(
+            candidate.decoded_filename.decoded,
+            candidate.zotero_meta,
+            citekey=resolved_citekey,
+        )
+
+    for key in fast_skipped_keys:
+        entry = new_entries[key]
+        resolved_citekey = _resolve_group_citekey(
+            key,
+            pre_aliases_by_canonical.get(key, []),
+            bib_citekeys,
+            new_entries,
+            canonical_entry=entry,
+        )
+        old_citekey = entry.get("citekey") or None
+        if (resolved_citekey or None) == old_citekey:
+            entry["citekey"] = resolved_citekey
+            continue
+
+        try:
+            target_path = resolve_output_path(dest, str(entry["output_path"]))
+            verify_tracked_output(
+                target_path,
+                expected_size=entry.get("output_size"),
+                expected_sha256=entry.get("output_sha256"),
+            )
+            updated_meta = PaperMetadata(
+                title=str(entry.get("title") or entry.get("series") or key),
+                authors=list(entry.get("authors") or []),
+                year=entry.get("year") or None,
+                series=str(entry.get("series") or entry.get("title") or key),
+                citekey=resolved_citekey,
+            )
+            if not pikepdf_available:
+                if not warned_no_pikepdf:
+                    print(
+                        "WARNING: pikepdf is not installed; skipping embedded PDF metadata.",
+                        file=stderr,
+                    )
+                    warned_no_pikepdf = True
+                entry["metadata_embedded"] = False
+                entry["metadata_attempted"] = False
+            elif not dry_run:
+                entry["metadata_attempted"] = True
+                try:
+                    meta_result = write_pdf_metadata(target_path, updated_meta)
+                    if meta_result is not None:
+                        entry["output_size"], entry["output_sha256"] = meta_result
+                        entry["metadata_embedded"] = True
+                except MetadataWriteError as exc:
+                    print(f"WARNING [{key}]: {exc}", file=stderr)
+                    entry["metadata_embedded"] = False
+
+            entry["citekey"] = resolved_citekey
+            report.skipped -= 1
+            report.updated += 1
+            action = f"UPDATE {key}: {target_path}"
+            report.actions.append(action)
+            if dry_run:
+                print(f"[dry-run] {action}", file=stdout)
+        except (OSError, SafetyError) as exc:
+            report.errors += 1
+            msg = f"ERROR [{key}]: {exc}"
+            report.error_messages.append(msg)
+            print(msg, file=stderr)
+            if key in old_entries:
+                new_entries[key] = dict(old_entries[key])
+
     # 4. Assign unique series names, write/move PDFs, and embed XMP + Info metadata.
     resolved_metadata = _assign_unique_series(candidates, used_series)
 
@@ -1083,6 +1248,7 @@ def sync_library(
                 "series": series_name,
                 "authors": list(final_meta.authors),
                 "year": final_meta.year,
+                "citekey": final_meta.citekey,
                 "folder_name": folder_name,
                 "output_path": rel_output,
                 "output_size": output_size,
@@ -1110,7 +1276,7 @@ def sync_library(
                 if old_entry.get("kind") == "pdf":
                     _reserve_existing_pdf(key, old_entry)
 
-    # 5. Reconcile alias lists and duplicate output paths.
+    # 5. Reconcile alias lists, duplicate output paths, citekeys, and paper counts.
     aliases_by_canonical: Dict[str, List[str]] = defaultdict(list)
     for dup_key, entry in new_entries.items():
         if entry.get("kind") == "duplicate":
@@ -1118,10 +1284,17 @@ def sync_library(
             if canon_key in new_entries and new_entries[canon_key].get("kind") == "pdf":
                 aliases_by_canonical[canon_key].append(dup_key)
                 entry["output_path"] = new_entries[canon_key].get("output_path")
+                entry["citekey"] = new_entries[canon_key].get("citekey")
 
     for canon_key, entry in new_entries.items():
         if entry.get("kind") == "pdf":
             entry["aliases"] = sorted(aliases_by_canonical.get(canon_key, []))
+            entry.setdefault("citekey", None)
+            report.papers_total += 1
+            if entry.get("citekey"):
+                report.papers_with_citekey += 1
+            else:
+                report.papers_without_citekey += 1
 
     if not dry_run:
         save_state(

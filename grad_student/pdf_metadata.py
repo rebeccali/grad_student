@@ -39,6 +39,7 @@ class PaperMetadata:
     authors: List[str] = field(default_factory=list)
     year: Optional[str] = None
     series: Optional[str] = None
+    citekey: Optional[str] = None
 
     @property
     def effective_series(self) -> str:
@@ -50,6 +51,7 @@ class PaperMetadata:
             "authors": list(self.authors),
             "year": self.year,
             "series": self.effective_series,
+            "citekey": self.citekey,
         }
 
 
@@ -133,11 +135,18 @@ def parse_pdf_filename_metadata(pdf_filename: str) -> PaperMetadata:
 def resolve_paper_metadata(
     pdf_filename: str,
     zotero_meta: Optional[ZoteroMetadata] = None,
+    citekey: Optional[str] = None,
 ) -> PaperMetadata:
-    """Resolve paper title, authors, and year from Zotero API metadata or filename."""
+    """Resolve paper title, authors, year, and citekey from Zotero/BibTeX metadata or filename."""
     parsed = parse_pdf_filename_metadata(pdf_filename)
+    explicit_citekey = _clean_text(citekey) if citekey else ""
     if zotero_meta is None:
-        return parsed
+        return PaperMetadata(
+            title=parsed.title,
+            authors=list(parsed.authors),
+            year=parsed.year,
+            citekey=explicit_citekey or None,
+        )
 
     title = _clean_text(zotero_meta.title) if zotero_meta.title else parsed.title
     authors = (
@@ -146,10 +155,12 @@ def resolve_paper_metadata(
         else list(parsed.authors)
     )
     year = _clean_text(zotero_meta.year) if zotero_meta.year else parsed.year
+    resolved_citekey = explicit_citekey or (_clean_text(zotero_meta.citekey) if zotero_meta.citekey else "")
     return PaperMetadata(
         title=title or parsed.title or "Untitled",
         authors=authors,
         year=year or None,
+        citekey=resolved_citekey or None,
     )
 
 
@@ -202,6 +213,7 @@ def build_xmp_packet(metadata: PaperMetadata) -> bytes:
     - ``dc:title`` and ``calibre:series/rdf:value`` to ``metadata.effective_series``
     - ``dc:creator`` to ``metadata.authors`` (when present)
     - ``dc:date`` to ``metadata.year`` (when present)
+    - ``dc:identifier`` to ``citekey:<citekey>`` (when present)
     """
     series_title = xml_escape(_strip_xml_illegal(metadata.effective_series))
     lines = [
@@ -238,6 +250,10 @@ def build_xmp_packet(metadata: PaperMetadata) -> bytes:
         lines.append(f"          <rdf:li>{xml_escape(clean_year)}</rdf:li>")
         lines.append("        </rdf:Seq>")
         lines.append("      </dc:date>")
+
+    clean_citekey = _strip_xml_illegal(metadata.citekey or "").strip()
+    if clean_citekey:
+        lines.append(f"      <dc:identifier>citekey:{xml_escape(clean_citekey)}</dc:identifier>")
 
     lines.extend(
         [
