@@ -828,31 +828,6 @@ def sync_library(
 
                 canonical_by_source_sha[source_pdf_sha256] = key
 
-                zotero_meta: Optional[ZoteroMetadata] = None
-                zotero_looked_up = False
-                if zotero_client is not None:
-                    try:
-                        zotero_meta = zotero_client.lookup_attachment_metadata(key)
-                        zotero_looked_up = True
-                    except ZoteroAPIError as exc:
-                        print(
-                            f"WARNING [{key}]: Zotero API lookup failed, using PDF filename: {exc}",
-                            file=stderr,
-                        )
-                elif old_entry and old_entry.get("zotero") and old_entry.get("prop_hash") == prop_info.prop_hash:
-                    cached = old_entry["zotero"]
-                    if isinstance(cached, dict):
-                        zotero_meta = ZoteroMetadata(
-                            title=cached.get("title"),
-                            creators=list(cached.get("creators") or []),
-                            year=cached.get("year"),
-                            doi=cached.get("doi"),
-                            citekey=cached.get("citekey"),
-                            parent_key=cached.get("parent_key"),
-                        )
-                        zotero_looked_up = bool(old_entry.get("zotero_looked_up"))
-
-                base_meta = resolve_paper_metadata(decoded_filename.decoded, zotero_meta)
                 candidates.append(
                     _CandidatePdf(
                         key=key,
@@ -862,9 +837,9 @@ def sync_library(
                         decoded_filename=decoded_filename,
                         pdf_basename=pdf_basename,
                         source_pdf_sha256=source_pdf_sha256,
-                        zotero_meta=zotero_meta,
-                        zotero_looked_up=zotero_looked_up,
-                        base_meta=base_meta,
+                        zotero_meta=None,
+                        zotero_looked_up=False,
+                        base_meta=resolve_paper_metadata(decoded_filename.decoded, None),
                     )
                 )
         except (zipfile.BadZipFile, OSError, SafetyError) as exc:
@@ -876,6 +851,52 @@ def sync_library(
                 new_entries[key] = old_entry
                 if old_entry.get("kind") == "pdf":
                     _reserve_existing_pdf(key, old_entry)
+
+    # 3b. Resolve optional Zotero metadata (batch-prefetched when >= 5 distinct PDFs).
+    if zotero_client is not None and len(candidates) >= 5:
+        try:
+            zotero_client.prefetch_attachments([c.key for c in candidates])
+        except ZoteroAPIError as exc:
+            print(
+                f"WARNING: Zotero batch prefetch failed, falling back to per-item lookups: {exc}",
+                file=stderr,
+            )
+
+    for candidate in candidates:
+        old_entry = candidate.old_entry
+        zotero_meta: Optional[ZoteroMetadata] = None
+        zotero_looked_up = False
+        if zotero_client is not None:
+            try:
+                zotero_meta = zotero_client.lookup_attachment_metadata(candidate.key)
+                zotero_looked_up = True
+            except ZoteroAPIError as exc:
+                print(
+                    f"WARNING [{candidate.key}]: Zotero API lookup failed, using PDF filename: {exc}",
+                    file=stderr,
+                )
+        elif (
+            old_entry
+            and old_entry.get("zotero")
+            and old_entry.get("prop_hash") == candidate.prop_info.prop_hash
+        ):
+            cached = old_entry["zotero"]
+            if isinstance(cached, dict):
+                zotero_meta = ZoteroMetadata(
+                    title=cached.get("title"),
+                    creators=list(cached.get("creators") or []),
+                    year=cached.get("year"),
+                    doi=cached.get("doi"),
+                    citekey=cached.get("citekey"),
+                    parent_key=cached.get("parent_key"),
+                )
+                zotero_looked_up = bool(old_entry.get("zotero_looked_up"))
+
+        candidate.zotero_meta = zotero_meta
+        candidate.zotero_looked_up = zotero_looked_up
+        candidate.base_meta = resolve_paper_metadata(
+            candidate.decoded_filename.decoded, zotero_meta
+        )
 
     # 4. Assign unique series names, write/move PDFs, and embed XMP + Info metadata.
     resolved_metadata = _assign_unique_series(candidates, used_series)
