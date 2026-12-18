@@ -10,7 +10,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
@@ -37,6 +37,7 @@ class ZoteroMetadata:
     doi: Optional[str] = None
     citekey: Optional[str] = None
     parent_key: Optional[str] = None
+    sort_creators: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -110,7 +111,7 @@ def parse_year(date_str: str, parsed_date: str = "") -> Optional[str]:
     return None
 
 
-def format_creators(creators: Any) -> List[str]:
+def format_creators(creators: Any, *, surname_first: bool = False) -> List[str]:
     """Format Zotero creator objects into clean display names."""
     if not isinstance(creators, list):
         return []
@@ -124,7 +125,9 @@ def format_creators(creators: Any) -> List[str]:
             continue
         first = (creator.get("firstName") or "").strip()
         last = (creator.get("lastName") or "").strip()
-        full = " ".join(part for part in (first, last) if part)
+        names = (last, first) if surname_first else (first, last)
+        separator = ", " if surname_first else " "
+        full = separator.join(part for part in names if part)
         if full:
             result.append(full)
     return result
@@ -158,6 +161,7 @@ def extract_metadata_from_item(
         doi=doi,
         citekey=citekey,
         parent_key=resolved_parent,
+        sort_creators=format_creators(data.get("creators"), surname_first=True),
     )
 
 
@@ -401,12 +405,5 @@ class ZoteroClient:
         # Standalone attachment (no parentItem, or parent missing): use attachment metadata.
         meta = extract_metadata_from_item(attachment, parent_key=None)
         if meta.title and meta.title.lower().endswith(".pdf"):
-            meta = ZoteroMetadata(
-                title=meta.title[:-4].strip() or None,
-                creators=meta.creators,
-                year=meta.year,
-                doi=meta.doi,
-                citekey=meta.citekey,
-                parent_key=None,
-            )
+            meta = replace(meta, title=meta.title[:-4].strip() or None)
         return meta

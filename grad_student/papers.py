@@ -25,13 +25,15 @@ def write_papers(db_path, dest, entries):
             # Older sync state can lack the checksum of the final PDF.
             _, digest = file_size_and_sha256(resolve_output_path(dest, str(output)))
         year = str(entry.get("year") or "")
+        zotero = entry.get("zotero") or {}
+        authors = zotero.get("sort_creators") or entry.get("authors") or []
         rows.append((
             paper_id,
             entry.get("citekey"),
             entry.get("title") or output.stem,
-            json.dumps(entry.get("authors") or [], ensure_ascii=False),
+            json.dumps(authors, ensure_ascii=False),
             int(year) if year.isascii() and year.isdecimal() else None,
-            (entry.get("zotero") or {}).get("doi"),
+            zotero.get("doi"),
             (Path(dest.name) / output).as_posix(),
             digest,
             now,

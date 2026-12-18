@@ -430,12 +430,12 @@ def test_mocked_zotero_api_enriches_title_and_metadata(tmp_path: Path) -> None:
                 "key": "PAR98765",
                 "title": "On the Geometry of Synthetic Flows",
                 "creators": [
-                    {"firstName": "Emmy", "lastName": "Noether"},
-                    {"firstName": "Maryam", "lastName": "Mirzakhani"},
+                    {"firstName": "Ari", "lastName": "Gravelwing"},
+                    {"firstName": "Sola", "lastName": "Driftstep"},
                 ],
                 "date": "2020-03-15",
                 "DOI": "10.1000/synthetic.2020",
-                "extra": "Citation Key: noether2020geometry",
+                "extra": "Citation Key: gravelwing2020geometry",
             },
         },
     }
@@ -465,11 +465,12 @@ def test_mocked_zotero_api_enriches_title_and_metadata(tmp_path: Path) -> None:
         assert entry["title"] == "On the Geometry of Synthetic Flows"
         assert entry["zotero"] == {
             "title": "On the Geometry of Synthetic Flows",
-            "creators": ["Emmy Noether", "Maryam Mirzakhani"],
+            "creators": ["Ari Gravelwing", "Sola Driftstep"],
             "year": "2020",
             "doi": "10.1000/synthetic.2020",
-            "citekey": "noether2020geometry",
+            "citekey": "gravelwing2020geometry",
             "parent_key": "PAR98765",
+            "sort_creators": ["Gravelwing, Ari", "Driftstep, Sola"],
         }
     finally:
         _chmod_tree(source, 0o700, 0o600)

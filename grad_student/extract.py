@@ -10,7 +10,7 @@ from .db import utc_now
 from .safety import resolve_output_path
 
 EXTRACTOR = "pymupdf-basic"
-VERSION = "1"
+VERSION = "2"
 CAPTION = re.compile(r"^((?:Figure|Fig\.|Table)\s+[A-Z]?\d+[a-z]?)\b", re.IGNORECASE)
 LINE_HYPHEN = re.compile(r"(?<=[^\W\d_])(?:-|\u00ad)[ \t]*\n[ \t]*(?=[a-z])")
 
@@ -51,7 +51,11 @@ def read_page(page, paper_id, page_number):
             ))
         else:
             paragraphs.append(text)
-    label = page.get_label()
+    try:
+        label = page.get_label()
+    except (IndexError, RuntimeError, ValueError):
+        # Damaged page-label metadata does not prevent extracting the page text.
+        label = None
     return (
         (paper_id, page_number, unicodedata.normalize("NFC", label) if label else None,
          "\n\n".join(paragraphs)),
@@ -84,7 +88,7 @@ def read_pdf(fitz, root, paper_id, pdf_path, expected_hash):
     if not pages:
         return pages, figures, page_count, "failed", "No pages could be read"
     if len(pages) != page_count:
-        return pages, figures, page_count, "partial", f"{page_count - len(pages)} pages failed"
+        return pages, figures, page_count, "partial", f"Pages failed: {page_count - len(pages)}"
     return pages, figures, page_count, "ok", None
 
 

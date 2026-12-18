@@ -1004,6 +1004,7 @@ def sync_library(
                     doi=cached.get("doi"),
                     citekey=cached.get("citekey"),
                     parent_key=cached.get("parent_key"),
+                    sort_creators=list(cached.get("sort_creators") or []),
                 )
                 zotero_looked_up = bool(old_entry.get("zotero_looked_up"))
 
