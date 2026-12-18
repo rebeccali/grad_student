@@ -2,25 +2,30 @@
 
 from __future__ import annotations
 
+import email.utils
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 DEFAULT_ZOTERO_ENV_PATH = Path.home() / ".config" / "grad_student" / "zotero.env"
 ZOTERO_API_BASE = "https://api.zotero.org"
+MAX_BATCH_KEYS = 50
+MAX_DELAY_SECONDS = 300.0
 _CITEKEY_RE = re.compile(r"^\s*Citation\s+Key\s*:\s*(.+?)\s*$", re.IGNORECASE)
 _YEAR_RE = re.compile(r"\b(1[0-9]{3}|2[0-9]{3})\b")
 
 
 @dataclass(frozen=True)
 class ZoteroConfig:
-    api_key: str
+    api_key: str = field(repr=False)
     user_id: Optional[str] = None
 
 
@@ -156,51 +161,144 @@ def extract_metadata_from_item(
     )
 
 
+def _parse_delay_seconds(raw_value: Optional[str]) -> Optional[float]:
+    """Parse a Zotero ``Backoff`` or HTTP ``Retry-After`` header value into seconds."""
+    if not raw_value:
+        return None
+    text = str(raw_value).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            dt = email.utils.parsedate_to_datetime(text)
+        except (TypeError, ValueError):
+            return None
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        seconds = (dt - datetime.now(timezone.utc)).total_seconds()
+    return min(max(0.0, seconds), MAX_DELAY_SECONDS)
+
+
+def _header_value(headers: Any, name: str) -> Optional[str]:
+    if headers is None:
+        return None
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        val = getter(name)
+        if val is not None:
+            return str(val)
+        # Fallback for plain dicts with non-canonical casing.
+        lower = name.lower()
+        items = getattr(headers, "items", None)
+        if callable(items):
+            for k, v in items():
+                if str(k).lower() == lower:
+                    return str(v)
+    return None
+
+
 class ZoteroAPIError(RuntimeError):
     """Raised when a Zotero API lookup fails unexpectedly."""
 
 
 class ZoteroClient:
-    """Minimal read-only Zotero Web API v3 client using urllib."""
+    """Minimal read-only Zotero Web API v3 client using urllib.
+
+    Respects Zotero ``Backoff`` and ``Retry-After`` headers, supports batched
+    ``itemKey`` prefetching, and redacts API keys from all error messages.
+    """
 
     def __init__(
         self,
         config: ZoteroConfig,
         base_url: str = ZOTERO_API_BASE,
         timeout: float = 15.0,
+        max_retries: int = 4,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self._api_key = config.api_key
         self._user_id = config.user_id
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
+        self._max_retries = max(0, max_retries)
+        self._sleep = sleep_fn
+        self._monotonic = monotonic_fn
+        self._backoff_until: float = 0.0
         self._item_cache: Dict[str, Optional[Dict[str, Any]]] = {}
 
-    def _get_json(self, path: str) -> Optional[Dict[str, Any]]:
+    def _redact(self, message: str) -> str:
+        if self._api_key and self._api_key in message:
+            return message.replace(self._api_key, "[REDACTED]")
+        return message
+
+    def _wait_for_backoff(self) -> None:
+        remaining = self._backoff_until - self._monotonic()
+        if remaining > 0:
+            self._sleep(remaining)
+
+    def _record_backoff(self, headers: Any) -> Optional[float]:
+        backoff_s = _parse_delay_seconds(_header_value(headers, "Backoff"))
+        if backoff_s is not None and backoff_s > 0:
+            self._backoff_until = max(self._backoff_until, self._monotonic() + backoff_s)
+        return backoff_s
+
+    def _request_json(self, path: str) -> Any:
         url = f"{self._base_url}{path}"
-        request = urllib.request.Request(
-            url,
-            headers={
-                "Zotero-API-Key": self._api_key,
-                "Zotero-API-Version": "3",
-                "Accept": "application/json",
-                "User-Agent": "grad_student/0.1",
-            },
-            method="GET",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=self._timeout) as response:
-                raw = response.read()
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                return None
-            raise ZoteroAPIError(f"Zotero API HTTP {exc.code} for {path}: {exc.reason}") from exc
-        except urllib.error.URLError as exc:
-            raise ZoteroAPIError(f"Zotero API request failed for {path}: {exc.reason}") from exc
+        attempt = 0
+        while True:
+            self._wait_for_backoff()
+            request = urllib.request.Request(
+                url,
+                headers={
+                    "Zotero-API-Key": self._api_key,
+                    "Zotero-API-Version": "3",
+                    "Accept": "application/json",
+                    "User-Agent": "grad_student/0.1",
+                },
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=self._timeout) as response:
+                    self._record_backoff(getattr(response, "headers", None))
+                    raw = response.read()
+                break
+            except urllib.error.HTTPError as exc:
+                headers = getattr(exc, "headers", None)
+                backoff_s = self._record_backoff(headers)
+                if exc.code == 404:
+                    return None
+                if exc.code in (429, 503) and attempt < self._max_retries:
+                    retry_after_s = _parse_delay_seconds(_header_value(headers, "Retry-After"))
+                    delay = max(retry_after_s or 0.0, backoff_s or 0.0)
+                    if delay <= 0.0:
+                        delay = min(float(2**attempt), MAX_DELAY_SECONDS)
+                    self._sleep(delay)
+                    attempt += 1
+                    continue
+                raise ZoteroAPIError(
+                    self._redact(f"Zotero API HTTP {exc.code} for {path}: {exc.reason}")
+                ) from None
+            except urllib.error.URLError as exc:
+                raise ZoteroAPIError(
+                    self._redact(f"Zotero API request failed for {path}: {exc.reason}")
+                ) from None
 
         try:
-            payload = json.loads(raw.decode("utf-8"))
+            return json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ZoteroAPIError(f"Invalid JSON from Zotero API for {path}: {exc}") from exc
+            raise ZoteroAPIError(
+                self._redact(f"Invalid JSON from Zotero API for {path}: {exc}")
+            ) from None
+
+    def _get_json(self, path: str) -> Optional[Dict[str, Any]]:
+        payload = self._request_json(path)
+        if payload is None:
+            return None
         if not isinstance(payload, dict):
             raise ZoteroAPIError(f"Unexpected Zotero API payload type for {path}")
         return payload
@@ -213,6 +311,67 @@ class ZoteroClient:
             self._user_id = str(payload["userID"])
             return self._user_id
         raise ZoteroAPIError("ZOTERO_USER_ID is not set and /keys/current did not return userID")
+
+    def prefetch_items(
+        self,
+        item_keys: Sequence[str],
+        batch_size: int = MAX_BATCH_KEYS,
+    ) -> None:
+        """Batch-fetch uncached item keys via ``/users/<id>/items?itemKey=...``."""
+        uncached: List[str] = []
+        seen: set[str] = set()
+        for key in item_keys:
+            if key and key not in self._item_cache and key not in seen:
+                seen.add(key)
+                uncached.append(key)
+        if not uncached:
+            return
+
+        user_id = self._ensure_user_id()
+        safe_user = urllib.parse.quote(user_id, safe="")
+        step = max(1, min(batch_size, MAX_BATCH_KEYS))
+
+        for start in range(0, len(uncached), step):
+            chunk = uncached[start : start + step]
+            query = urllib.parse.urlencode(
+                {"itemKey": ",".join(chunk), "limit": str(len(chunk))}
+            )
+            payload = self._request_json(f"/users/{safe_user}/items?{query}")
+            if not isinstance(payload, list):
+                raise ZoteroAPIError("Unexpected Zotero batch items payload type")
+
+            found_keys: set[str] = set()
+            for item in payload:
+                if not isinstance(item, dict):
+                    continue
+                item_key = item.get("key") or (item.get("data") or {}).get("key")
+                if isinstance(item_key, str) and item_key:
+                    self._item_cache[item_key] = item
+                    found_keys.add(item_key)
+
+            for key in chunk:
+                if key not in found_keys:
+                    self._item_cache[key] = None
+
+    def prefetch_attachments(
+        self,
+        attachment_keys: Sequence[str],
+        batch_size: int = MAX_BATCH_KEYS,
+    ) -> None:
+        """Batch-fetch attachments and then their parent items to minimize API calls."""
+        self.prefetch_items(attachment_keys, batch_size=batch_size)
+        parent_keys: List[str] = []
+        for key in attachment_keys:
+            attachment = self._item_cache.get(key)
+            if not attachment:
+                continue
+            data = attachment.get("data") or {}
+            if isinstance(data, Mapping):
+                parent_key = (data.get("parentItem") or "").strip()
+                if parent_key:
+                    parent_keys.append(parent_key)
+        if parent_keys:
+            self.prefetch_items(parent_keys, batch_size=batch_size)
 
     def get_item(self, item_key: str) -> Optional[Dict[str, Any]]:
         if item_key in self._item_cache:
