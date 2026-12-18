@@ -82,6 +82,9 @@ def build_parser() -> argparse.ArgumentParser:
     search_parser.add_argument("--json", action="store_true", help="Print results as a JSON array.")
     search_parser.add_argument("--db", type=Path, default=DEFAULT_DB)
 
+    check_parser = subparsers.add_parser("check-db", help="Validate the extraction database.")
+    check_parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+
     return parser
 
 
@@ -151,7 +154,8 @@ def main(
                 results = search(db, args.words, args.n)
                 if args.json:
                     print(json.dumps(results, ensure_ascii=False), file=stdout)
-                for hit in ([] if args.json else results):
+                    return 0
+                for hit in results:
                     citation = hit["citekey"] or hit["paper_id"]
                     page = f"p. {hit['page']}"
                     if hit["label"] and hit["label"] != str(hit["page"]):
@@ -159,6 +163,16 @@ def main(
                     year = f" ({hit['year']})" if hit["year"] is not None else ""
                     print(f"{citation}, {page} | {hit['title']}{year}\n  {hit['snippet']}",
                           file=stdout)
+            elif args.command == "check-db":
+                from .check_db import check
+
+                db.execute("BEGIN")
+                counts, issues = check(db, db_path.parent)
+                for name, count in counts.items():
+                    print(f"{name}: {count}", file=stdout)
+                for name, count in issues.items():
+                    print(f"{name}: {count}", file=stderr)
+                return 1 if issues else 0
     except ImportError:
         print("Error: extract requires PyMuPDF (install grad-student[extract]).", file=stderr)
         return 2
