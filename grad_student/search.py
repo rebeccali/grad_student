@@ -73,13 +73,17 @@ def index(db):
     return indexed, db.execute("SELECT count(*) FROM passages").fetchone()[0]
 
 
-def search(db, words, limit=10):
+def scoped_count(db, predicate="1", params=()):
+    return db.execute(f"SELECT count(*) FROM papers p WHERE {predicate}", params).fetchone()[0]
+
+
+def search(db, words, limit=10, predicate="1", params=()):
     terms = re.findall(r"[^\W_]+", unicodedata.normalize("NFC", words))
     # Quoted words form an implicit AND query, independent of user punctuation.
     if not terms:
         return []
     query = " ".join(f'"{word}"' for word in terms)
-    rows = db.execute("""
+    rows = db.execute(f"""
         SELECT p.paper_id, p.citekey, p.title, p.year, s.page, pg.label,
                snippet(passages_fts, 0, '[', ']', ' … ', 32) AS snippet,
                rank AS score
@@ -87,7 +91,7 @@ def search(db, words, limit=10):
         JOIN passages s ON s.passage_id = passages_fts.rowid
         JOIN papers p ON p.paper_id = s.paper_id
         LEFT JOIN pages pg ON pg.paper_id = s.paper_id AND pg.page = s.page
-        WHERE passages_fts MATCH ?
+        WHERE passages_fts MATCH ? AND {predicate}
         ORDER BY rank LIMIT ?
-    """, (query, limit))
+    """, (query, *params, limit))
     return [dict(row) for row in rows]

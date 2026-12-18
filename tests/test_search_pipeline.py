@@ -69,7 +69,7 @@ def test_extract_index_search_and_check(library):
 
     code, out, err = run_command(db_path, "search", 'sea "ice"*', "--json")
     assert code == 0, err
-    hits = json.loads(out)
+    hits = json.loads(out)["results"]
     assert [(h["paper_id"], h["page"], h["label"]) for h in hits] == [("ABCD1234", 2, "S4")]
     assert "[sea] [ice]" in hits[0]["snippet"]
     assert "Indexed 0 papers" in run_command(db_path, "index")[1]
@@ -124,6 +124,7 @@ def test_sync_upsert_and_cascade(library):
     _chmod_tree(source, 0o555, 0o444)
     assert sync_library(source, dest, state_path=state, allow_mass_delete=True).errors == 0
     with open_db(db_path) as db:
-        for table in ("papers", "extraction_runs", "pages", "figures", "passages", "index_runs"):
+        for table in ("papers", "paper_collections", "extraction_runs", "pages", "figures",
+                      "passages", "index_runs"):
             assert db.execute(f"SELECT * FROM {table} WHERE paper_id = 'ABCD1234'").fetchall() == []
         assert db.execute("SELECT count(*) FROM passages_fts WHERE passages_fts MATCH 'sea'").fetchone()[0] == 0

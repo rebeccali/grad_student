@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, TextIO, Tuple
 
 from .bibtex import AttachmentCitekeys, IncompleteBibTeXError, read_attachment_citekeys
 from .db import DB_NAME
-from .papers import write_papers
+from .papers import refresh_collections, write_papers
 from .pdf_metadata import (
     MetadataWriteError,
     PaperMetadata,
@@ -1341,6 +1341,8 @@ def sync_library(
                 report.papers_without_citekey += 1
 
     if not dry_run:
+        if zotero_client is not None:
+            refresh_collections(zotero_client, new_entries, stderr)
         save_state(
             resolved_state_path,
             {

@@ -9,7 +9,7 @@ from pathlib import Path
 from .db import EXTRACTION_SCHEMA
 from .safety import SafetyError, resolve_output_path
 
-TABLES = ("papers", "extraction_runs", "pages", "figures")
+TABLES = ("papers", "paper_collections", "extraction_runs", "pages", "figures")
 
 
 def columns(db, table):

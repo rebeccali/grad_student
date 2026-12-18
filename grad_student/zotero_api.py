@@ -387,6 +387,51 @@ class ZoteroClient:
         self._item_cache[item_key] = payload
         return payload
 
+    def attachment_collection_keys(self, key: str) -> Optional[set[str]]:
+        attachment = self.get_item(key)
+        if attachment is None:
+            return None
+        data = attachment.get("data") or {}
+        parent_key = data.get("parentItem")
+        if parent_key:
+            parent = self.get_item(parent_key)
+            if parent is None:
+                return None
+            data = parent.get("data") or {}
+        keys = data.get("collections")
+        return set(keys) if isinstance(keys, list) else None
+
+    def collection_paths(self, keys: set[str]) -> Dict[str, str]:
+        if not keys:
+            return {}
+        user_id = urllib.parse.quote(self._ensure_user_id(), safe="")
+        collections = {}
+        limit = 100
+        for start in range(0, 2**31, limit):
+            page = self._request_json(f"/users/{user_id}/collections?limit={limit}&start={start}")
+            if not isinstance(page, list):
+                raise ZoteroAPIError("Unexpected Zotero collections payload")
+            for item in page:
+                data = item.get("data") or {}
+                key = item.get("key") or data.get("key")
+                if key and data.get("name"):
+                    collections[key] = data
+            if len(page) < limit:
+                break
+
+        paths = {}
+        for key in keys:
+            names, seen = [], set()
+            current = key
+            while current and current in collections and current not in seen:
+                seen.add(current)
+                data = collections[current]
+                names.append(data["name"])
+                current = data.get("parentCollection")
+            if not current:
+                paths[key] = "/".join(reversed(names))
+        return paths
+
     def lookup_attachment_metadata(self, attachment_key: str) -> Optional[ZoteroMetadata]:
         """Look up an attachment KEY and, if present, its parentItem metadata."""
         attachment = self.get_item(attachment_key)

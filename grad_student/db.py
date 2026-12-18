@@ -9,6 +9,15 @@ DB_NAME = "grad_student.db"
 DEFAULT_DB = Path.home() / "reading" / DB_NAME
 SCHEMA_VERSION = 1
 
+COLLECTIONS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS paper_collections (
+    paper_id TEXT NOT NULL REFERENCES papers ON DELETE CASCADE,
+    collection_key TEXT NOT NULL,
+    collection_path TEXT NOT NULL,
+    PRIMARY KEY (paper_id, collection_key)
+);
+"""
+
 EXTRACTION_SCHEMA = """
 CREATE TABLE IF NOT EXISTS papers (
     paper_id TEXT PRIMARY KEY NOT NULL,
@@ -52,7 +61,7 @@ CREATE TABLE IF NOT EXISTS figures (
     table_text TEXT
 );
 CREATE INDEX IF NOT EXISTS figures_paper_page ON figures (paper_id, page);
-"""
+""" + COLLECTIONS_SCHEMA
 
 SEARCH_SCHEMA = """
 CREATE TABLE IF NOT EXISTS passages (
@@ -109,6 +118,10 @@ def open_db(path, *, create=False):
             )
         elif version != SCHEMA_VERSION:
             raise sqlite3.DatabaseError(f"Unsupported database schema version {version}")
+        elif create and db.execute("""
+            SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'paper_collections'
+        """).fetchone() is None:
+            db.execute(COLLECTIONS_SCHEMA)
         yield db
     finally:
         db.close()

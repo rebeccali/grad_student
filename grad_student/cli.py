@@ -79,8 +79,11 @@ def build_parser() -> argparse.ArgumentParser:
     search_parser = subparsers.add_parser("search", help="Find keyword matches with page citations.")
     search_parser.add_argument("words")
     search_parser.add_argument("-n", type=int, default=10, help="Maximum results (default: 10).")
-    search_parser.add_argument("--json", action="store_true", help="Print results as a JSON array.")
+    search_parser.add_argument("--json", action="store_true", help="Print scope count and results as JSON.")
     search_parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+    search_parser.add_argument("--collection", action="append", default=[], metavar="PREFIX",
+                               help="Restrict results to this collection or its descendants.")
+    search_parser.add_argument("--all", action="store_true", help="Ignore the configured scope.")
 
     check_parser = subparsers.add_parser("check-db", help="Validate the extraction database.")
     check_parser.add_argument("--db", type=Path, default=DEFAULT_DB)
@@ -147,14 +150,21 @@ def main(
                 indexed, total = index(db)
                 print(f"Indexed {indexed} papers ({total} passages total)", file=stdout)
             elif args.command == "search":
-                from .search import search
+                from .scope import Scope, load_scope
+                from .search import scoped_count, search
 
                 if args.n < 1:
                     parser.error("-n must be positive")
-                results = search(db, args.words, args.n)
+                scope = Scope() if args.all else load_scope()
+                predicate, params = scope.predicate(args.collection)
+                db.execute("BEGIN")
+                in_scope = scoped_count(db, predicate, params)
+                results = search(db, args.words, args.n, predicate, params)
                 if args.json:
-                    print(json.dumps(results, ensure_ascii=False), file=stdout)
+                    print(json.dumps({"papers_in_scope": in_scope, "results": results},
+                                     ensure_ascii=False), file=stdout)
                     return 0
+                print(f"Papers in scope: {in_scope}", file=stdout)
                 for hit in results:
                     citation = hit["citekey"] or hit["paper_id"]
                     page = f"p. {hit['page']}"
@@ -176,7 +186,7 @@ def main(
     except ImportError:
         print("Error: extract requires PyMuPDF (install grad-student[extract]).", file=stderr)
         return 2
-    except (OSError, sqlite3.Error) as exc:
+    except (OSError, sqlite3.Error, ValueError) as exc:
         print(f"Error: {exc}", file=stderr)
         return 2
     return 0

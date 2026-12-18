@@ -5,6 +5,37 @@ from pathlib import Path
 
 from .db import open_db, utc_now
 from .safety import file_size_and_sha256, resolve_output_path
+from .zotero_api import ZoteroAPIError
+
+
+def refresh_collections(client, entries, err):
+    """Refresh collection metadata even when the PDF itself fast-skipped."""
+    primaries = {key: entry for key, entry in entries.items() if entry.get("kind") == "pdf"}
+    item_keys = {key for key in primaries}
+    for entry in primaries.values():
+        item_keys.update(entry.get("aliases", ()))
+    if not item_keys:
+        return
+    try:
+        client.prefetch_attachments(sorted(item_keys))
+        memberships = {key: client.attachment_collection_keys(key) for key in item_keys}
+        collection_keys = set().union(*(keys for keys in memberships.values() if keys))
+        paths = client.collection_paths(collection_keys)
+    except ZoteroAPIError:
+        print("WARNING: could not refresh Zotero collections. Keeping cached memberships.", file=err)
+        return
+
+    unresolved = 0
+    for key, entry in primaries.items():
+        keys = memberships[key]
+        if keys is not None:
+            keys = keys.union(*(memberships[alias] or set() for alias in entry.get("aliases", ())))
+        if keys is None or not keys <= paths.keys():
+            unresolved += 1
+            continue
+        entry["collections"] = {collection: paths[collection] for collection in sorted(keys)}
+    if unresolved:
+        print(f"WARNING: collection memberships unavailable for {unresolved} papers.", file=err)
 
 
 def write_papers(db_path, dest, entries):
@@ -61,3 +92,16 @@ def write_papers(db_path, dest, entries):
             if paper_id not in active
         ]
         db.executemany("DELETE FROM papers WHERE paper_id = ?", stale)
+        for paper_id in active:
+            collections = entries[paper_id].get("collections")
+            if collections is None:
+                continue
+            stored = dict(db.execute("""
+                SELECT collection_key, collection_path FROM paper_collections WHERE paper_id = ?
+            """, (paper_id,)))
+            if stored != collections:
+                db.execute("DELETE FROM paper_collections WHERE paper_id = ?", (paper_id,))
+                db.executemany("""
+                    INSERT INTO paper_collections (paper_id, collection_key, collection_path)
+                    VALUES (?, ?, ?)
+                """, ((paper_id, key, path) for key, path in collections.items()))
