@@ -98,8 +98,9 @@ def test_sync_upsert_and_cascade(library):
     assert sync_library(source, dest, state_path=state).errors == 0
     assert run_command(db_path, "extract")[0] == 0
     assert run_command(db_path, "index")[0] == 0
-    with open_db(db_path) as db:
+    with open_db(db_path) as db, db:
         row = db.execute("SELECT * FROM papers WHERE paper_id = 'ABCD1234'").fetchone()
+        db.execute("INSERT INTO paper_collections VALUES ('ABCD1234', 'QRST2345', 'Example')")
         assert row["title"] == "Synthetic Tides"
         assert row["year"] == 2024
         assert json.loads(row["authors"]) == ["Flotsam"]

@@ -1334,6 +1334,9 @@ def sync_library(
         if entry.get("kind") == "pdf":
             entry["aliases"] = sorted(aliases_by_canonical.get(canon_key, []))
             entry.setdefault("citekey", None)
+            cached_collections = old_entries.get(canon_key, {}).get("collections")
+            if cached_collections is not None:
+                entry.setdefault("collections", cached_collections)
             report.papers_total += 1
             if entry.get("citekey"):
                 report.papers_with_citekey += 1

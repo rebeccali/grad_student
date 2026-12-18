@@ -234,6 +234,7 @@ class ZoteroClient:
         self._monotonic = monotonic_fn
         self._backoff_until: float = 0.0
         self._item_cache: Dict[str, Optional[Dict[str, Any]]] = {}
+        self._batch_misses: set[str] = set()
 
     def _redact(self, message: str) -> str:
         if self._api_key and self._api_key in message:
@@ -356,6 +357,7 @@ class ZoteroClient:
             for key in chunk:
                 if key not in found_keys:
                     self._item_cache[key] = None
+                    self._batch_misses.add(key)
 
     def prefetch_attachments(
         self,
@@ -377,7 +379,10 @@ class ZoteroClient:
         if parent_keys:
             self.prefetch_items(parent_keys, batch_size=batch_size)
 
-    def get_item(self, item_key: str) -> Optional[Dict[str, Any]]:
+    def get_item(self, item_key: str, *, retry_batch_miss: bool = False) -> Optional[Dict[str, Any]]:
+        if retry_batch_miss and item_key in self._batch_misses:
+            self._batch_misses.remove(item_key)
+            self._item_cache.pop(item_key, None)
         if item_key in self._item_cache:
             return self._item_cache[item_key]
         user_id = self._ensure_user_id()
@@ -388,18 +393,20 @@ class ZoteroClient:
         return payload
 
     def attachment_collection_keys(self, key: str) -> Optional[set[str]]:
-        attachment = self.get_item(key)
+        attachment = self.get_item(key, retry_batch_miss=True)
         if attachment is None:
             return None
         data = attachment.get("data") or {}
         parent_key = data.get("parentItem")
         if parent_key:
-            parent = self.get_item(parent_key)
+            parent = self.get_item(parent_key, retry_batch_miss=True)
             if parent is None:
                 return None
             data = parent.get("data") or {}
         keys = data.get("collections")
-        return set(keys) if isinstance(keys, list) else None
+        if isinstance(keys, list) and all(isinstance(key, str) for key in keys):
+            return set(keys)
+        return None
 
     def collection_paths(self, keys: set[str]) -> Dict[str, str]:
         if not keys:
@@ -407,17 +414,24 @@ class ZoteroClient:
         user_id = urllib.parse.quote(self._ensure_user_id(), safe="")
         collections = {}
         limit = 100
-        for start in range(0, 2**31, limit):
+        start = 0
+        while True:
             page = self._request_json(f"/users/{user_id}/collections?limit={limit}&start={start}")
             if not isinstance(page, list):
                 raise ZoteroAPIError("Unexpected Zotero collections payload")
+            previous_count = len(collections)
             for item in page:
-                data = item.get("data") or {}
+                if not isinstance(item, dict) or not isinstance(item.get("data"), dict):
+                    raise ZoteroAPIError("Unexpected Zotero collection payload")
+                data = item["data"]
                 key = item.get("key") or data.get("key")
-                if key and data.get("name"):
+                if isinstance(key, str) and isinstance(data.get("name"), str):
                     collections[key] = data
             if len(page) < limit:
                 break
+            if len(collections) == previous_count:
+                raise ZoteroAPIError("Zotero collection pagination stopped advancing")
+            start += len(page)
 
         paths = {}
         for key in keys:

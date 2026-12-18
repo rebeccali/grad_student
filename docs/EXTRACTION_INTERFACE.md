@@ -17,7 +17,7 @@ This is the contract between the **extractor** (the owner builds it) and the res
 
 | Table | Owner | Others |
 |---|---|---|
-| `papers` | sync | read only |
+| `papers`, `paper_collections` | sync | read only |
 | `extraction_runs`, `pages`, `figures` | extractor | read only |
 | `passages`, `passages_fts`, `index_runs`, plus later search indexes | search | read only |
 
@@ -39,6 +39,17 @@ This is the contract between the **extractor** (the owner builds it) and the res
 
 - Duplicate PDFs collapsed by sync appear once, under their primary `paper_id`.
 - A paper removed from Zotero is deleted from `papers`. Extractor rows for it cascade away (foreign keys, `ON DELETE CASCADE`).
+
+## `paper_collections` (written by sync)
+
+| Column | Type | Notes |
+|---|---|---|
+| `paper_id` | TEXT, FK → papers | Deleted with the paper (`ON DELETE CASCADE`) |
+| `collection_key` | TEXT | Zotero collection key |
+| `collection_path` | TEXT | Full collection name, such as `Parent/Child` |
+| PK | (`paper_id`, `collection_key`) | |
+
+- Sync uses the parent item's collections for child attachments and refreshes them with the Zotero API even when the PDF is unchanged.
 
 ## What the extractor must do
 

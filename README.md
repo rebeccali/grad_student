@@ -94,6 +94,10 @@ After syncing the library, install PyMuPDF in the reading venv and run the pipel
 
 These commands use `~/reading/grad_student.db` by default. Pass `--db PATH` for a library in another directory. Search requires all query terms and returns ranked passages with a PDF page number and a printed label when available. Add `--json` for structured results.
 
+With the Zotero API configured, sync refreshes collection memberships. Copy [scope.example.toml](scope.example.toml) to `~/.config/grad_student/scope.toml` and edit the double-quoted collection paths there. An exclusion covers a full collection path and descendants. A paper stays in scope if at least one membership is outside the exclusions. Unfiled papers are included by default.
+
+Search reports the number of papers in scope. Repeat `--collection PREFIX` to match any of the requested collections or their descendants within your scope. Use `--all` to ignore the private scope, including when selecting a collection excluded by default.
+
 Run `extract` and `index` again after syncing new PDFs. Use `extract --force` to retry failures or rebuild all extracted pages. The basic extractor reads text already present in the PDF and can capture text captions. Scanned pages may have empty text. `check-db` reports extraction coverage and exits nonzero on interface violations. The [extraction interface](docs/EXTRACTION_INTERFACE.md) defines the tables for replacement extractors.
 
 ## Running tests

@@ -1,0 +1,3 @@
+# Copy to ~/.config/grad_student/scope.toml and edit there.
+exclude_collections = ["Synthetic Notes", "Invented Topics/Drafts"]
+include_unfiled = true
