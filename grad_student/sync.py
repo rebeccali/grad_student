@@ -12,11 +12,11 @@ import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TextIO, Tuple
 
-from .bibtex import load_attachment_citekeys
+from .bibtex import AttachmentCitekeys, read_attachment_citekeys
 from .pdf_metadata import (
     MetadataWriteError,
     PaperMetadata,
@@ -88,6 +88,7 @@ class SyncReport:
     papers_total: int = 0
     papers_with_citekey: int = 0
     papers_without_citekey: int = 0
+    citekey_conflicts: int = 0
     actions: List[str] = field(default_factory=list)
     error_messages: List[str] = field(default_factory=list)
     held_back: List[str] = field(default_factory=list)
@@ -104,6 +105,7 @@ class SyncReport:
             f"  duplicates: {self.duplicates}",
             f"  non-PDF zips: {self.non_pdf_zips}",
             f"  citekeys: {self.papers_with_citekey} of {self.papers_total} papers ({self.papers_without_citekey} without)",
+            f"  citekey conflicts: {self.citekey_conflicts}",
             f"  errors: {self.errors}",
         ]
         if self.held_back:
@@ -542,12 +544,12 @@ def _metadata_matches_entry(entry: Dict[str, Any], meta: PaperMetadata) -> bool:
 
 def _direct_key_citekey(
     key: str,
-    bib_citekeys: Optional[Dict[str, str]],
+    bib_citekeys: Optional[AttachmentCitekeys],
     zotero_meta: Optional[ZoteroMetadata] = None,
     entry_dict: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     if bib_citekeys is not None:
-        bib_val = bib_citekeys.get(key) or bib_citekeys.get(key.upper())
+        bib_val = bib_citekeys.mapping.get(key.upper())
         if bib_val:
             return bib_val
     if zotero_meta is not None and zotero_meta.citekey:
@@ -564,11 +566,14 @@ def _direct_key_citekey(
 def _resolve_group_citekey(
     canonical_key: str,
     alias_keys: List[str],
-    bib_citekeys: Optional[Dict[str, str]],
-    entries_by_key: Dict[str, Dict[str, Any]],
+    bib_citekeys: Optional[AttachmentCitekeys],
+    old_entries: Dict[str, Dict[str, Any]],
     canonical_zotero_meta: Optional[ZoteroMetadata] = None,
     canonical_entry: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
+    conflicts = bib_citekeys.conflicts if bib_citekeys is not None else set()
+    if canonical_key.upper() in conflicts:
+        return old_entries.get(canonical_key, {}).get("citekey")
     direct = _direct_key_citekey(
         canonical_key,
         bib_citekeys,
@@ -578,10 +583,15 @@ def _resolve_group_citekey(
     if direct:
         return direct
     for alias_key in sorted(alias_keys):
+        alias_entry = old_entries.get(alias_key, {})
+        if alias_key.upper() in conflicts:
+            if alias_entry.get("citekey"):
+                return alias_entry["citekey"]
+            continue
         alias_direct = _direct_key_citekey(
             alias_key,
             bib_citekeys,
-            entry_dict=entries_by_key.get(alias_key),
+            entry_dict=alias_entry,
         )
         if alias_direct:
             return alias_direct
@@ -608,15 +618,15 @@ def sync_library(
     assert_source_read_only(source, dest=dest)
     assert_source_read_only(source, dest=resolved_state_path.parent)
 
-    bib_citekeys: Optional[Dict[str, str]] = None
+    bib_citekeys: Optional[AttachmentCitekeys] = None
     if bib_path is not None:
         if not bib_path.is_file():
             raise FileNotFoundError(f"BibTeX file not found: {bib_path}")
-        bib_citekeys = load_attachment_citekeys(bib_path)
+        bib_citekeys = read_attachment_citekeys(bib_path)
     else:
         candidate_bib = default_bib_path(dest)
         if candidate_bib.is_file():
-            bib_citekeys = load_attachment_citekeys(candidate_bib)
+            bib_citekeys = read_attachment_citekeys(candidate_bib)
 
     pikepdf_available = is_pikepdf_available()
     warned_no_pikepdf = False
@@ -630,6 +640,10 @@ def sync_library(
     used_series: Dict[str, str] = {}
     canonical_by_source_sha: Dict[str, str] = {}
     report = SyncReport()
+    if bib_citekeys is not None:
+        report.citekey_conflicts = len(bib_citekeys.conflicts)
+        for key in sorted(bib_citekeys.conflicts):
+            print(f"WARNING [{key}]: conflicting BibTeX citekeys", file=stderr)
 
     # Discover current <KEY>.zip attachments in source (top-level only).
     current_keys: List[str] = sorted(
@@ -990,15 +1004,11 @@ def sync_library(
             candidate.key,
             pre_aliases_by_canonical.get(candidate.key, []),
             bib_citekeys,
-            new_entries,
+            old_entries,
             canonical_zotero_meta=candidate.zotero_meta,
             canonical_entry=cached_entry,
         )
-        candidate.base_meta = resolve_paper_metadata(
-            candidate.decoded_filename.decoded,
-            candidate.zotero_meta,
-            citekey=resolved_citekey,
-        )
+        candidate.base_meta = replace(candidate.base_meta, citekey=resolved_citekey)
 
     for key in fast_skipped_keys:
         entry = new_entries[key]
@@ -1006,7 +1016,7 @@ def sync_library(
             key,
             pre_aliases_by_canonical.get(key, []),
             bib_citekeys,
-            new_entries,
+            old_entries,
             canonical_entry=entry,
         )
         old_citekey = entry.get("citekey") or None
@@ -1284,7 +1294,10 @@ def sync_library(
             if canon_key in new_entries and new_entries[canon_key].get("kind") == "pdf":
                 aliases_by_canonical[canon_key].append(dup_key)
                 entry["output_path"] = new_entries[canon_key].get("output_path")
-                entry["citekey"] = new_entries[canon_key].get("citekey")
+                if bib_citekeys is not None and dup_key.upper() in bib_citekeys.conflicts:
+                    entry["citekey"] = old_entries.get(dup_key, {}).get("citekey")
+                else:
+                    entry["citekey"] = new_entries[canon_key].get("citekey")
 
     for canon_key, entry in new_entries.items():
         if entry.get("kind") == "pdf":

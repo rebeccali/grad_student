@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 _STORAGE_KEY_RE = re.compile(r"(?:^|[/:\\])storage[/\\]([A-Z0-9]{8})(?:[/\\]|$)")
 _YEAR_RE = re.compile(r"\b(1\d{3}|2\d{3})\b")
@@ -384,15 +384,34 @@ def load_bib_file(path: Path) -> List[BibEntry]:
     return parse_bibtex(path.read_text(encoding="utf-8", errors="replace"))
 
 
-def build_attachment_citekey_map(entries: Sequence[BibEntry]) -> Dict[str, str]:
-    """Map each Zotero 8-character attachment key to its Better BibTeX citekey."""
+@dataclass(frozen=True)
+class AttachmentCitekeys:
+    mapping: Dict[str, str]
+    conflicts: Set[str]
+
+
+def _collect_attachment_citekeys(entries: Sequence[BibEntry]) -> AttachmentCitekeys:
     mapping: Dict[str, str] = {}
+    conflicts: Set[str] = set()
     for entry in entries:
         for att_key in entry.attachment_keys:
-            mapping.setdefault(att_key, entry.citekey)
-    return mapping
+            if mapping.setdefault(att_key, entry.citekey) != entry.citekey:
+                conflicts.add(att_key)
+    for att_key in conflicts:
+        del mapping[att_key]
+    return AttachmentCitekeys(mapping, conflicts)
+
+
+def build_attachment_citekey_map(entries: Sequence[BibEntry]) -> Dict[str, str]:
+    """Map attachment keys with an unambiguous Better BibTeX citekey."""
+    return _collect_attachment_citekeys(entries).mapping
+
+
+def read_attachment_citekeys(path: Path) -> AttachmentCitekeys:
+    """Read attachment mappings and report any conflicting keys."""
+    return _collect_attachment_citekeys(load_bib_file(path))
 
 
 def load_attachment_citekeys(path: Path) -> Dict[str, str]:
     """Load a ``.bib`` file and return an ``attachment_key -> citekey`` mapping."""
-    return build_attachment_citekey_map(load_bib_file(path))
+    return read_attachment_citekeys(path).mapping

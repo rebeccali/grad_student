@@ -314,6 +314,42 @@ def test_incremental_sync_backfills_citekeys_onto_existing_synced_papers_and_ali
         _chmod_tree(source, 0o700, 0o600)
 
 
+@pytest.mark.parametrize("previous", [None, "originalKey"])
+def test_conflicting_attachment_citekeys(tmp_path: Path, previous: Optional[str]) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    dest = tmp_path / "reading" / "papers"
+    bib_path = tmp_path / "library.bib"
+    _write_attachment(source, "DUP00001", "Example.pdf", _make_pdf_bytes("conflict"), "h1")
+
+    try:
+        _chmod_tree(source, 0o555, 0o444)
+        if previous:
+            bib_path.write_text(
+                "@article{originalKey, file={/storage/DUP00001/paper.pdf}}\n",
+                encoding="utf-8",
+            )
+            sync_library(source, dest, bib_path=bib_path)
+
+        bib_path.write_text(
+            "@article{firstKey, file={/storage/DUP00001/paper.pdf}}\n"
+            "@article{secondKey, file={/storage/DUP00001/paper.pdf}}\n"
+            "@article{firstKey, file={/storage/DUP00001/paper.pdf}}\n",
+            encoding="utf-8",
+        )
+        err = io.StringIO()
+        report = sync_library(source, dest, bib_path=bib_path, err=err)
+        state = json.loads(default_state_path(dest).read_text(encoding="utf-8"))
+        assert state["entries"]["DUP00001"]["citekey"] == previous
+        assert report.citekey_conflicts == 1
+        summary = report.format_summary()
+        assert "citekey conflicts: 1" in summary
+        assert "DUP00001" not in summary
+        assert err.getvalue().count("WARNING [DUP00001]: conflicting BibTeX citekeys") == 1
+    finally:
+        _chmod_tree(source, 0o700, 0o600)
+
+
 def test_cli_bib_option_and_missing_explicit_bib_error(tmp_path: Path) -> None:
     source = tmp_path / "ro_src"
     source.mkdir()
