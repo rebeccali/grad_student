@@ -1,0 +1,253 @@
+"""Optional Zotero Web API v3 client for enriching attachment titles and metadata."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional
+
+DEFAULT_ZOTERO_ENV_PATH = Path.home() / ".config" / "grad_student" / "zotero.env"
+ZOTERO_API_BASE = "https://api.zotero.org"
+_CITEKEY_RE = re.compile(r"^\s*Citation\s+Key\s*:\s*(.+?)\s*$", re.IGNORECASE)
+_YEAR_RE = re.compile(r"\b(1[0-9]{3}|2[0-9]{3})\b")
+
+
+@dataclass(frozen=True)
+class ZoteroConfig:
+    api_key: str
+    user_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ZoteroMetadata:
+    title: Optional[str] = None
+    creators: List[str] = field(default_factory=list)
+    year: Optional[str] = None
+    doi: Optional[str] = None
+    citekey: Optional[str] = None
+    parent_key: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def parse_env_file(path: Path) -> Dict[str, str]:
+    """Parse a simple KEY=VALUE .env file."""
+    values: Dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key:
+            values[key] = value
+    return values
+
+
+def load_zotero_config(
+    env: Optional[Mapping[str, str]] = None,
+    env_file: Optional[Path] = None,
+) -> Optional[ZoteroConfig]:
+    """Load Zotero API credentials from environment variables or zotero.env.
+
+    Environment variables take precedence over values in *env_file*.
+    Returns None if no ``ZOTERO_API_KEY`` is configured.
+    """
+    environ = os.environ if env is None else env
+    file_path = DEFAULT_ZOTERO_ENV_PATH if env_file is None else env_file
+    file_values = parse_env_file(file_path)
+
+    api_key = (environ.get("ZOTERO_API_KEY") or file_values.get("ZOTERO_API_KEY") or "").strip()
+    if not api_key:
+        return None
+
+    user_id = (environ.get("ZOTERO_USER_ID") or file_values.get("ZOTERO_USER_ID") or "").strip()
+    return ZoteroConfig(api_key=api_key, user_id=user_id or None)
+
+
+def parse_citekey(extra: str) -> Optional[str]:
+    """Extract a Better BibTeX ``Citation Key:`` value from a Zotero ``extra`` field."""
+    if not extra:
+        return None
+    for line in extra.splitlines():
+        match = _CITEKEY_RE.match(line)
+        if match:
+            value = match.group(1).strip()
+            if value:
+                return value
+    return None
+
+
+def parse_year(date_str: str, parsed_date: str = "") -> Optional[str]:
+    """Extract a four-digit year from Zotero ``parsedDate`` or ``date`` strings."""
+    for candidate in (parsed_date, date_str):
+        if not candidate:
+            continue
+        match = _YEAR_RE.search(candidate)
+        if match:
+            return match.group(1)
+    return None
+
+
+def format_creators(creators: Any) -> List[str]:
+    """Format Zotero creator objects into clean display names."""
+    if not isinstance(creators, list):
+        return []
+    result: List[str] = []
+    for creator in creators:
+        if not isinstance(creator, dict):
+            continue
+        single_name = (creator.get("name") or "").strip()
+        if single_name:
+            result.append(single_name)
+            continue
+        first = (creator.get("firstName") or "").strip()
+        last = (creator.get("lastName") or "").strip()
+        full = " ".join(part for part in (first, last) if part)
+        if full:
+            result.append(full)
+    return result
+
+
+def extract_metadata_from_item(
+    item_payload: Mapping[str, Any],
+    parent_key: Optional[str] = None,
+) -> ZoteroMetadata:
+    """Extract structured paper metadata from a Zotero API item JSON object."""
+    data = item_payload.get("data") or {}
+    meta = item_payload.get("meta") or {}
+    if not isinstance(data, Mapping):
+        data = {}
+    if not isinstance(meta, Mapping):
+        meta = {}
+
+    title = (data.get("title") or "").strip() or None
+    creators = format_creators(data.get("creators"))
+    year = parse_year(
+        str(data.get("date") or ""),
+        str(meta.get("parsedDate") or ""),
+    )
+    doi = (data.get("DOI") or "").strip() or None
+    citekey = parse_citekey(str(data.get("extra") or ""))
+    resolved_parent = parent_key or (data.get("key") if parent_key is not None else None)
+    return ZoteroMetadata(
+        title=title,
+        creators=creators,
+        year=year,
+        doi=doi,
+        citekey=citekey,
+        parent_key=resolved_parent,
+    )
+
+
+class ZoteroAPIError(RuntimeError):
+    """Raised when a Zotero API lookup fails unexpectedly."""
+
+
+class ZoteroClient:
+    """Minimal read-only Zotero Web API v3 client using urllib."""
+
+    def __init__(
+        self,
+        config: ZoteroConfig,
+        base_url: str = ZOTERO_API_BASE,
+        timeout: float = 15.0,
+    ) -> None:
+        self._api_key = config.api_key
+        self._user_id = config.user_id
+        self._base_url = base_url.rstrip("/")
+        self._timeout = timeout
+        self._item_cache: Dict[str, Optional[Dict[str, Any]]] = {}
+
+    def _get_json(self, path: str) -> Optional[Dict[str, Any]]:
+        url = f"{self._base_url}{path}"
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Zotero-API-Key": self._api_key,
+                "Zotero-API-Version": "3",
+                "Accept": "application/json",
+                "User-Agent": "grad_student/0.1",
+            },
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self._timeout) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise ZoteroAPIError(f"Zotero API HTTP {exc.code} for {path}: {exc.reason}") from exc
+        except urllib.error.URLError as exc:
+            raise ZoteroAPIError(f"Zotero API request failed for {path}: {exc.reason}") from exc
+
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ZoteroAPIError(f"Invalid JSON from Zotero API for {path}: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ZoteroAPIError(f"Unexpected Zotero API payload type for {path}")
+        return payload
+
+    def _ensure_user_id(self) -> str:
+        if self._user_id:
+            return self._user_id
+        payload = self._get_json("/keys/current")
+        if payload and payload.get("userID") is not None:
+            self._user_id = str(payload["userID"])
+            return self._user_id
+        raise ZoteroAPIError("ZOTERO_USER_ID is not set and /keys/current did not return userID")
+
+    def get_item(self, item_key: str) -> Optional[Dict[str, Any]]:
+        if item_key in self._item_cache:
+            return self._item_cache[item_key]
+        user_id = self._ensure_user_id()
+        safe_user = urllib.parse.quote(user_id, safe="")
+        safe_key = urllib.parse.quote(item_key, safe="")
+        payload = self._get_json(f"/users/{safe_user}/items/{safe_key}")
+        self._item_cache[item_key] = payload
+        return payload
+
+    def lookup_attachment_metadata(self, attachment_key: str) -> Optional[ZoteroMetadata]:
+        """Look up an attachment KEY and, if present, its parentItem metadata."""
+        attachment = self.get_item(attachment_key)
+        if not attachment:
+            return None
+        data = attachment.get("data") or {}
+        if not isinstance(data, Mapping):
+            return None
+
+        parent_key = (data.get("parentItem") or "").strip() or None
+        if parent_key:
+            parent = self.get_item(parent_key)
+            if parent:
+                return extract_metadata_from_item(parent, parent_key=parent_key)
+
+        # Standalone attachment (no parentItem, or parent missing): use attachment metadata.
+        meta = extract_metadata_from_item(attachment, parent_key=None)
+        if meta.title and meta.title.lower().endswith(".pdf"):
+            meta = ZoteroMetadata(
+                title=meta.title[:-4].strip() or None,
+                creators=meta.creators,
+                year=meta.year,
+                doi=meta.doi,
+                citekey=meta.citekey,
+                parent_key=None,
+            )
+        return meta

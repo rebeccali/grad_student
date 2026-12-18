@@ -7,7 +7,10 @@ PLAN-*.md
 *.db
 *.sqlite
 library/
+reading/
 
 __pycache__/
+.pytest_cache/
+*.egg-info/
 .venv/
 .DS_Store

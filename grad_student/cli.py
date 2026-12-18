@@ -1,0 +1,106 @@
+"""Command-line interface for grad_student."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import Optional, Sequence, TextIO
+
+from .safety import SafetyError
+from .sync import default_state_path, sync_library
+from .zotero_api import DEFAULT_ZOTERO_ENV_PATH, ZoteroClient, load_zotero_config
+
+DEFAULT_DEST_PATH = Path.home() / "reading" / "papers"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="grad_student",
+        description="Tools for organizing a personal research library built on Zotero.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    sync_parser = subparsers.add_parser(
+        "sync",
+        help="Copy PDFs out of a read-only Zotero WebDAV folder incrementally.",
+    )
+    sync_parser.add_argument(
+        "--source",
+        required=True,
+        type=Path,
+        help="Path to the read-only Zotero WebDAV folder containing <KEY>.zip and <KEY>.prop files.",
+    )
+    sync_parser.add_argument(
+        "--dest",
+        type=Path,
+        default=DEFAULT_DEST_PATH,
+        help=f"Destination folder for synced papers (default: {DEFAULT_DEST_PATH}).",
+    )
+    sync_parser.add_argument(
+        "--state",
+        type=Path,
+        default=None,
+        help="Path to the sync state JSON file (default: <dest>/../.grad_student/sync-state.json).",
+    )
+    sync_parser.add_argument(
+        "--zotero-env",
+        type=Path,
+        default=DEFAULT_ZOTERO_ENV_PATH,
+        help=f"Optional env file with ZOTERO_API_KEY and ZOTERO_USER_ID (default: {DEFAULT_ZOTERO_ENV_PATH}).",
+    )
+    sync_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print planned copies, updates, and removals without writing anything.",
+    )
+    sync_parser.add_argument(
+        "--allow-mass-delete",
+        action="store_true",
+        help="Allow removing more than 10 copies or 20%% of tracked copies in one run (still refuses if source has zero zips).",
+    )
+
+    return parser
+
+
+def main(
+    argv: Optional[Sequence[str]] = None,
+    out: Optional[TextIO] = None,
+    err: Optional[TextIO] = None,
+) -> int:
+    stdout = sys.stdout if out is None else out
+    stderr = sys.stderr if err is None else err
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "sync":
+        source = args.source.expanduser()
+        dest = args.dest.expanduser()
+        state_path = (
+            args.state.expanduser() if args.state is not None else default_state_path(dest)
+        )
+        zotero_env = args.zotero_env.expanduser()
+
+        zotero_config = load_zotero_config(env_file=zotero_env)
+        zotero_client = ZoteroClient(zotero_config) if zotero_config is not None else None
+
+        try:
+            report = sync_library(
+                source=source,
+                dest=dest,
+                state_path=state_path,
+                dry_run=args.dry_run,
+                allow_mass_delete=args.allow_mass_delete,
+                zotero_client=zotero_client,
+                out=stdout,
+                err=stderr,
+            )
+        except SafetyError as exc:
+            print(f"Error: {exc}", file=stderr)
+            return 2
+
+        print(report.format_summary(dry_run=args.dry_run), file=stdout)
+        return 0 if report.errors == 0 else 1
+
+    parser.error(f"Unknown command: {args.command}")
+    return 2
