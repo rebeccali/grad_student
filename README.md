@@ -42,6 +42,7 @@ python3 -m grad_student sync --source /path/to/zotero-webdav --dest ~/reading/pa
 - **Destination (`--dest`):** defaults to `~/reading/papers`, writing one folder per paper (`~/reading/papers/<Title>/<Title>.pdf`) so readers like Kavita group files cleanly. We use `~/reading/` instead of `~/library/` so nothing ever lands inside macOS's case-insensitive `~/Library/`.
 - **State file (`--state`):** defaults to `<dest>/../.grad_student/sync-state.json` (`~/reading/.grad_student/sync-state.json` for the default destination). Tracks each attachment key's `.prop` hash, output path, title, Better BibTeX `citekey`, raw zip filename bytes, and optional Zotero metadata.
 - **Better BibTeX citekeys (`--bib`):** defaults to `<dest>/../zotero_lib.bib` (`~/reading/zotero_lib.bib` for the default destination) when that file exists. Parses each entry's `file` field to map 8-character Zotero attachment keys (`storage/<KEY>/...`) to their Better BibTeX citekey, resolves duplicate aliases to whichever key has a citekey, stores `citekey` in `sync-state.json`, writes `dc:identifier` (`citekey:<key>`) into XMP when metadata is embedded, and reports paper citekey counts in the summary.
+- **BibTeX export checks:** sync keeps prior citekeys and warns if the export is missing, incomplete, or has fewer than 80% as many entries with attachment keys as the last accepted export. When different citekeys refer to the same attachment key, sync keeps its previous citekey if available and counts the conflict in the summary. Attachment keys involved in conflicts appear in the warning log.
 - **Read-only safety:** `sync` refuses to run with a non-zero exit if `--source` or any file inside it is writable by the current user, opens zips read-only, verifies output size/SHA-256 before removing any file, and never deletes anything outside `--dest`.
 - **Mass-deletion guard:** `sync` refuses to remove more than 10 copies or 20% of tracked copies (whichever is smaller) in a single run unless `--allow-mass-delete` is passed, and never deletes anything when `--source` lists zero `.zip` files.
 - **Incremental behavior:** unchanged `.prop` hashes are skipped; changed hashes re-extract; removed zips delete only the synced copy under `--dest`; non-PDF zips (such as web snapshots) are skipped and counted in the summary.
@@ -75,7 +76,7 @@ Install or update it on the laptop (idempotent):
 
 - Installs the push script to `~/Library/Application Support/grad_student/push-bib.sh` and the plist to `~/Library/LaunchAgents/local.grad-student.bib-push.plist`.
 - Reads the local `.bib` strictly read-only, logs to `~/Library/Logs/grad_student-bib-push.log`, and quietly exits to retry later if the sync host is unreachable.
-- Requires an explicit `user@host:/absolute/path` destination so SSH always targets the intended sync account.
+- Requires an explicit `user@host:/absolute/path` destination ending in `/reading/zotero_lib.bib`. The path accepts letters, digits, slashes, underscores, hyphens, and single dots.
 - Verify status with `launchctl print gui/$(id -u)/local.grad-student.bib-push` and check `tail -n 20 ~/Library/Logs/grad_student-bib-push.log`.
 
 ## Running tests

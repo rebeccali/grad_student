@@ -350,7 +350,57 @@ def test_conflicting_attachment_citekeys(tmp_path: Path, previous: Optional[str]
         _chmod_tree(source, 0o700, 0o600)
 
 
-def test_cli_bib_option_and_missing_explicit_bib_error(tmp_path: Path) -> None:
+def test_suspect_bib_preserves_citekeys_until_complete_export(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    dest = tmp_path / "reading" / "papers"
+    dest.parent.mkdir()
+    bib_path = default_bib_path(dest)
+    keys = [f"SAFE{i:04d}" for i in range(5)]
+    for i, key in enumerate(keys):
+        _write_attachment(source, key, f"Example {i}.pdf", _make_pdf_bytes(key), f"h{i}")
+
+    def export(count: int, prefix: str = "original") -> str:
+        return "".join(
+            f"@article{{{prefix}{i}, file={{/storage/{key}/paper.pdf}}}}\n"
+            for i, key in enumerate(keys[:count])
+        )
+
+    def citekeys() -> list[Optional[str]]:
+        state = json.loads(default_state_path(dest).read_text(encoding="utf-8"))
+        return [state["entries"][key]["citekey"] for key in keys]
+
+    try:
+        _chmod_tree(source, 0o555, 0o444)
+        bib_path.write_text(export(5), encoding="utf-8")
+        assert sync_library(source, dest).papers_with_citekey == 5
+
+        for content, warning in [
+            (export(5, "changed") + "@article{truncated, title={Unclosed", "incomplete BibTeX"),
+            (export(3), "dropped from 5 to 3"),
+            (None, "BibTeX file not found"),
+            (export(3), "dropped from 5 to 3"),
+        ]:
+            if content is None:
+                bib_path.unlink()
+            else:
+                bib_path.write_text(content, encoding="utf-8")
+            err = io.StringIO()
+            report = sync_library(source, dest, err=err)
+            assert (report.updated, report.errors, report.papers_with_citekey) == (0, 0, 5)
+            assert citekeys() == [f"original{i}" for i in range(5)]
+            assert warning in err.getvalue()
+
+        # A complete export at exactly 80% can remove a legitimately absent citekey.
+        bib_path.write_text(export(4), encoding="utf-8")
+        report = sync_library(source, dest)
+        assert (report.updated, report.errors, report.papers_with_citekey) == (1, 0, 4)
+        assert citekeys() == ["original0", "original1", "original2", "original3", None]
+    finally:
+        _chmod_tree(source, 0o700, 0o600)
+
+
+def test_cli_bib_option_and_missing_explicit_bib_warning(tmp_path: Path) -> None:
     source = tmp_path / "ro_src"
     source.mkdir()
     _write_attachment(source, "CLIB0001", "Hopper - 1953 - Compilers.pdf", b"%PDF-1.4 hopper", "hc1")
@@ -372,7 +422,7 @@ def test_cli_bib_option_and_missing_explicit_bib_error(tmp_path: Path) -> None:
     try:
         _chmod_tree(source, 0o555, 0o444)
 
-        # Explicit missing --bib fails cleanly with exit code 2.
+        # Explicit missing --bib warns and lets the rest of sync proceed.
         err_missing = io.StringIO()
         code_missing = main(
             [
@@ -389,7 +439,7 @@ def test_cli_bib_option_and_missing_explicit_bib_error(tmp_path: Path) -> None:
             out=io.StringIO(),
             err=err_missing,
         )
-        assert code_missing == 2
+        assert code_missing == 0
         assert "not found" in err_missing.getvalue().lower()
 
         # Valid --bib maps citekey and reports counts in summary.

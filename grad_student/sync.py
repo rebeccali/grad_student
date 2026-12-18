@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TextIO, Tuple
 
-from .bibtex import AttachmentCitekeys, read_attachment_citekeys
+from .bibtex import AttachmentCitekeys, IncompleteBibTeXError, read_attachment_citekeys
 from .pdf_metadata import (
     MetadataWriteError,
     PaperMetadata,
@@ -572,8 +572,11 @@ def _resolve_group_citekey(
     canonical_entry: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     conflicts = bib_citekeys.conflicts if bib_citekeys is not None else set()
+    previous = old_entries.get(canonical_key, {}).get("citekey")
     if canonical_key.upper() in conflicts:
-        return old_entries.get(canonical_key, {}).get("citekey")
+        return previous
+    if bib_citekeys is None and previous:
+        return previous
     direct = _direct_key_citekey(
         canonical_key,
         bib_citekeys,
@@ -618,16 +621,6 @@ def sync_library(
     assert_source_read_only(source, dest=dest)
     assert_source_read_only(source, dest=resolved_state_path.parent)
 
-    bib_citekeys: Optional[AttachmentCitekeys] = None
-    if bib_path is not None:
-        if not bib_path.is_file():
-            raise FileNotFoundError(f"BibTeX file not found: {bib_path}")
-        bib_citekeys = read_attachment_citekeys(bib_path)
-    else:
-        candidate_bib = default_bib_path(dest)
-        if candidate_bib.is_file():
-            bib_citekeys = read_attachment_citekeys(candidate_bib)
-
     pikepdf_available = is_pikepdf_available()
     warned_no_pikepdf = False
 
@@ -635,6 +628,29 @@ def sync_library(
     old_entries: Dict[str, Dict[str, Any]] = {
         k: dict(v) for k, v in state.get("entries", {}).items()
     }
+    # Older state only recorded citekeys for synced attachments.
+    previous_count = state.get("bib_mapped_entries")
+    if previous_count is None:
+        previous_count = len({entry["citekey"] for entry in old_entries.values() if entry.get("citekey")})
+    bib_mapped_entries = state.get("bib_mapped_entries")
+    bib_citekeys: Optional[AttachmentCitekeys] = None
+    bib_warning = None
+    try:
+        bib_citekeys = read_attachment_citekeys(bib_path or default_bib_path(dest))
+    except FileNotFoundError:
+        bib_warning = "BibTeX file not found"
+    except IncompleteBibTeXError as exc:
+        bib_warning = f"incomplete BibTeX export ({exc})"
+    except (OSError, UnicodeError):
+        bib_warning = "could not read BibTeX export"
+
+    if bib_citekeys is not None:
+        current_count = bib_citekeys.mapped_entries
+        if current_count * 5 < previous_count * 4:
+            bib_warning = f"BibTeX mapped entries dropped from {previous_count} to {current_count} (below 80%)"
+        else:
+            bib_mapped_entries = current_count
+
     new_entries: Dict[str, Dict[str, Any]] = {}
     used_folders: Dict[str, str] = {}
     used_series: Dict[str, str] = {}
@@ -644,6 +660,9 @@ def sync_library(
         report.citekey_conflicts = len(bib_citekeys.conflicts)
         for key in sorted(bib_citekeys.conflicts):
             print(f"WARNING [{key}]: conflicting BibTeX citekeys", file=stderr)
+    if bib_warning:
+        print(f"WARNING: {bib_warning}. Keeping previous citekeys.", file=stderr)
+        bib_citekeys = None
 
     # Discover current <KEY>.zip attachments in source (top-level only).
     current_keys: List[str] = sorted(
@@ -1294,7 +1313,9 @@ def sync_library(
             if canon_key in new_entries and new_entries[canon_key].get("kind") == "pdf":
                 aliases_by_canonical[canon_key].append(dup_key)
                 entry["output_path"] = new_entries[canon_key].get("output_path")
-                if bib_citekeys is not None and dup_key.upper() in bib_citekeys.conflicts:
+                if bib_citekeys is None and "citekey" in old_entries.get(dup_key, {}):
+                    entry["citekey"] = old_entries[dup_key]["citekey"]
+                elif bib_citekeys is not None and dup_key.upper() in bib_citekeys.conflicts:
                     entry["citekey"] = old_entries.get(dup_key, {}).get("citekey")
                 else:
                     entry["citekey"] = new_entries[canon_key].get("citekey")
@@ -1315,6 +1336,7 @@ def sync_library(
             {
                 "version": STATE_VERSION,
                 "entries": new_entries,
+                "bib_mapped_entries": bib_mapped_entries,
             },
         )
 

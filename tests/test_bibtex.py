@@ -4,14 +4,34 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from grad_student.bibtex import (
     BibEntry,
+    IncompleteBibTeXError,
     build_attachment_citekey_map,
     extract_attachment_keys,
     load_attachment_citekeys,
     load_bib_file,
     parse_bibtex,
 )
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "@",
+        "@article",
+        "@article{unfinished",
+        "@article{unfinished, title={Nested {value}",
+        '@article{unfinished, title="Unclosed quote',
+        "@article(unfinished, title={Closed value}",
+        "@comment{Unclosed comment",
+    ],
+)
+def test_parse_rejects_incomplete_tail(tail: str) -> None:
+    with pytest.raises(IncompleteBibTeXError):
+        parse_bibtex("@article{complete, title={Complete}}\n" + tail)
 
 
 def test_parse_basic_entries_and_multi_file_mapping() -> None:

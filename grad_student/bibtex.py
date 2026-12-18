@@ -11,9 +11,6 @@ _STORAGE_KEY_RE = re.compile(r"(?:^|[/:\\])storage[/\\]([A-Z0-9]{8})(?:[/\\]|$)"
 _YEAR_RE = re.compile(r"\b(1\d{3}|2\d{3})\b")
 _WHITESPACE_RE = re.compile(r"\s+")
 
-_NON_ENTRY_TYPES = frozenset({"comment", "preamble", "string"})
-
-
 @dataclass(frozen=True)
 class BibEntry:
     """Minimal bibliographic entry parsed from a Better BibTeX ``.bib`` file."""
@@ -165,6 +162,8 @@ class _BibScanner:
             elif ch == close_delim:
                 depth -= 1
             self._pos += 1
+        if depth:
+            raise IncompleteBibTeXError("unterminated directive")
 
     def _read_braced_value(self) -> str:
         """Read ``{...}`` with arbitrary nesting, returning inner content."""
@@ -189,7 +188,7 @@ class _BibScanner:
                     self._pos += 1
                     return text[start:end]
             self._pos += 1
-        return text[start : self._pos]
+        raise IncompleteBibTeXError("unterminated braced value")
 
     def _read_quoted_value(self) -> str:
         """Read ``"..."`` respecting nested ``{...}`` and ``\"`` escapes."""
@@ -216,8 +215,9 @@ class _BibScanner:
                 self._pos += 1
                 continue
             if ch == "}":
-                if brace_depth > 0:
-                    brace_depth -= 1
+                if brace_depth == 0:
+                    raise IncompleteBibTeXError("unbalanced braces in quoted value")
+                brace_depth -= 1
                 out.append(ch)
                 self._pos += 1
                 continue
@@ -226,7 +226,7 @@ class _BibScanner:
                 return "".join(out)
             out.append(ch)
             self._pos += 1
-        return "".join(out)
+        raise IncompleteBibTeXError("unterminated quoted value")
 
     def _read_value_atom(self) -> Optional[str]:
         self._skip_ws_and_comments()
@@ -240,7 +240,7 @@ class _BibScanner:
         start = self._pos
         text = self._text
         n = self._n
-        while self._pos < n and text[self._pos] not in ",}#)\r\n\t ":
+        while self._pos < n and text[self._pos] not in ",{}#)\r\n\t ":
             self._pos += 1
         token = text[start : self._pos].strip()
         if not token:
@@ -274,7 +274,7 @@ class _BibScanner:
             ch = text[self._pos]
             if ch == close_delim:
                 self._pos += 1
-                break
+                return fields
             if ch == ",":
                 self._pos += 1
                 continue
@@ -299,7 +299,7 @@ class _BibScanner:
             self._skip_ws_and_comments()
             if self._pos < n and text[self._pos] == ",":
                 self._pos += 1
-        return fields
+        raise IncompleteBibTeXError("unterminated entry")
 
     def parse(self) -> List[BibEntry]:
         entries: List[BibEntry] = []
@@ -319,19 +319,30 @@ class _BibScanner:
             self._pos += 1  # consume '@'
             self._skip_ws_and_comments()
             entry_type = self._read_identifier().lower()
+            if self._pos >= n:
+                raise IncompleteBibTeXError("unterminated entry header")
             if not entry_type:
                 continue
 
             self._skip_ws_and_comments()
-            if self._pos >= n or text[self._pos] not in ("{", "("):
+            if self._pos >= n:
+                raise IncompleteBibTeXError("unterminated entry header")
+            if text[self._pos] not in ("{", "("):
                 continue
 
             open_delim = text[self._pos]
             close_delim = "}" if open_delim == "{" else ")"
             self._pos += 1  # consume opening delimiter
 
-            if entry_type in ("comment", "preamble"):
+            if entry_type == "comment":
                 self._skip_balanced(open_delim, close_delim)
+                continue
+
+            if entry_type == "preamble":
+                self._read_value_expr()
+                if self._pos >= n or text[self._pos] != close_delim:
+                    raise IncompleteBibTeXError("unterminated preamble")
+                self._pos += 1
                 continue
 
             if entry_type == "string":
@@ -374,6 +385,10 @@ class _BibScanner:
         return entries
 
 
+class IncompleteBibTeXError(ValueError):
+    """The export has an unfinished entry or unbalanced value."""
+
+
 def parse_bibtex(text: str) -> List[BibEntry]:
     """Parse bibliographic entries from BibTeX *text*."""
     return _BibScanner(text).parse()
@@ -381,13 +396,14 @@ def parse_bibtex(text: str) -> List[BibEntry]:
 
 def load_bib_file(path: Path) -> List[BibEntry]:
     """Read and parse a UTF-8 BibTeX ``.bib`` file."""
-    return parse_bibtex(path.read_text(encoding="utf-8", errors="replace"))
+    return parse_bibtex(path.read_text(encoding="utf-8"))
 
 
 @dataclass(frozen=True)
 class AttachmentCitekeys:
     mapping: Dict[str, str]
     conflicts: Set[str]
+    mapped_entries: int
 
 
 def _collect_attachment_citekeys(entries: Sequence[BibEntry]) -> AttachmentCitekeys:
@@ -399,7 +415,7 @@ def _collect_attachment_citekeys(entries: Sequence[BibEntry]) -> AttachmentCitek
                 conflicts.add(att_key)
     for att_key in conflicts:
         del mapping[att_key]
-    return AttachmentCitekeys(mapping, conflicts)
+    return AttachmentCitekeys(mapping, conflicts, sum(bool(entry.attachment_keys) for entry in entries))
 
 
 def build_attachment_citekey_map(entries: Sequence[BibEntry]) -> Dict[str, str]:
