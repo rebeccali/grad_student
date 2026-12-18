@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sqlite3
 import sys
 from pathlib import Path
@@ -72,6 +73,15 @@ def build_parser() -> argparse.ArgumentParser:
     extract_parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     extract_parser.add_argument("--force", action="store_true", help="Re-extract all papers.")
 
+    index_parser = subparsers.add_parser("index", help="Update the keyword index.")
+    index_parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+
+    search_parser = subparsers.add_parser("search", help="Find keyword matches with page citations.")
+    search_parser.add_argument("words")
+    search_parser.add_argument("-n", type=int, default=10, help="Maximum results (default: 10).")
+    search_parser.add_argument("--json", action="store_true", help="Print results as a JSON array.")
+    search_parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+
     return parser
 
 
@@ -128,6 +138,27 @@ def main(
                 ))
                 print(f"Extracted {sum(counts.values()) - counts['superseded']} papers ({detail})",
                       file=stdout)
+            elif args.command == "index":
+                from .search import index
+
+                indexed, total = index(db)
+                print(f"Indexed {indexed} papers ({total} passages total)", file=stdout)
+            elif args.command == "search":
+                from .search import search
+
+                if args.n < 1:
+                    parser.error("-n must be positive")
+                results = search(db, args.words, args.n)
+                if args.json:
+                    print(json.dumps(results, ensure_ascii=False), file=stdout)
+                for hit in ([] if args.json else results):
+                    citation = hit["citekey"] or hit["paper_id"]
+                    page = f"p. {hit['page']}"
+                    if hit["label"] and hit["label"] != str(hit["page"]):
+                        page += f" (label {hit['label']})"
+                    year = f" ({hit['year']})" if hit["year"] is not None else ""
+                    print(f"{citation}, {page} | {hit['title']}{year}\n  {hit['snippet']}",
+                          file=stdout)
     except ImportError:
         print("Error: extract requires PyMuPDF (install grad-student[extract]).", file=stderr)
         return 2
