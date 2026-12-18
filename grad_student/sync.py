@@ -263,8 +263,11 @@ def _extract_pdf_atomically(
     zf: zipfile.ZipFile,
     member: zipfile.ZipInfo,
     target_path: Path,
-) -> None:
-    """Extract *member* from read-only *zf* to *target_path* via an atomic replace."""
+) -> Tuple[int, str]:
+    """Extract *member* from read-only *zf* to *target_path* via an atomic replace.
+
+    Returns ``(size_bytes, sha256_hexdigest)`` of the written PDF.
+    """
     target_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=".pdf-",
@@ -272,9 +275,17 @@ def _extract_pdf_atomically(
         dir=str(target_path.parent),
     )
     tmp_path = Path(tmp_name)
+    hasher = hashlib.sha256()
+    total_bytes = 0
     try:
         with zf.open(member, "r") as src_fh, os.fdopen(fd, "wb") as dst_fh:
-            shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
+            while True:
+                chunk = src_fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                dst_fh.write(chunk)
+                hasher.update(chunk)
+                total_bytes += len(chunk)
             dst_fh.flush()
             os.fsync(dst_fh.fileno())
         os.chmod(tmp_path, 0o644)
@@ -285,6 +296,7 @@ def _extract_pdf_atomically(
         except OSError:
             pass
         raise
+    return total_bytes, hasher.hexdigest()
 
 
 def _pick_unique_folder(
@@ -410,7 +422,13 @@ def sync_library(
         for old_key, old_entry in pending_pdf_removals:
             stored_output = str(old_entry["output_path"])
             try:
-                existed = safe_remove_output(dest, stored_output, dry_run=dry_run)
+                existed = safe_remove_output(
+                    dest,
+                    stored_output,
+                    expected_size=old_entry.get("output_size"),
+                    expected_sha256=old_entry.get("output_sha256"),
+                    dry_run=dry_run,
+                )
             except SafetyError as exc:
                 report.errors += 1
                 msg = f"ERROR [{old_key}]: {exc}"
@@ -489,7 +507,13 @@ def sync_library(
                     report.non_pdf_zips += 1
                     # If this key previously produced a PDF, clean up the stale copy.
                     if old_entry and old_entry.get("kind") == "pdf" and old_entry.get("output_path"):
-                        existed = safe_remove_output(dest, str(old_entry["output_path"]), dry_run=dry_run)
+                        existed = safe_remove_output(
+                            dest,
+                            str(old_entry["output_path"]),
+                            expected_size=old_entry.get("output_size"),
+                            expected_sha256=old_entry.get("output_sha256"),
+                            dry_run=dry_run,
+                        )
                         if existed:
                             report.removed += 1
                             action = f"REMOVE {key}: {dest / old_entry['output_path']}"
@@ -537,8 +561,11 @@ def sync_library(
                 was_pdf = bool(old_entry and old_entry.get("kind") == "pdf")
                 old_rel_output = str(old_entry["output_path"]) if (was_pdf and old_entry and old_entry.get("output_path")) else None
 
+                output_size: Optional[int] = old_entry.get("output_size") if old_entry else None
+                output_sha256: Optional[str] = old_entry.get("output_sha256") if old_entry else None
+
                 if not dry_run:
-                    _extract_pdf_atomically(zf, pdf_info, target_path)
+                    output_size, output_sha256 = _extract_pdf_atomically(zf, pdf_info, target_path)
                     if old_rel_output and old_rel_output != rel_output:
                         old_target = resolve_output_path(dest, old_rel_output)
                         # Guard against case-only rename on case-insensitive filesystems (macOS APFS).
@@ -548,7 +575,13 @@ def sync_library(
                             and os.path.samefile(old_target, target_path)
                         )
                         if not same_file:
-                            safe_remove_output(dest, old_rel_output, dry_run=False)
+                            safe_remove_output(
+                                dest,
+                                old_rel_output,
+                                expected_size=old_entry.get("output_size") if old_entry else None,
+                                expected_sha256=old_entry.get("output_sha256") if old_entry else None,
+                                dry_run=False,
+                            )
 
                 if was_pdf:
                     report.updated += 1
@@ -574,6 +607,8 @@ def sync_library(
                     "title": raw_title,
                     "folder_name": folder_name,
                     "output_path": rel_output,
+                    "output_size": output_size,
+                    "output_sha256": output_sha256,
                     "pdf_filename": decoded_filename.decoded,
                     "pdf_filename_encoding": decoded_filename.encoding,
                     "pdf_filename_raw_hex": decoded_filename.raw_bytes.hex(),

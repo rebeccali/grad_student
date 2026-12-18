@@ -12,6 +12,7 @@ from grad_student.safety import (
     SafetyError,
     SourceReadOnlyError,
     assert_source_read_only,
+    file_size_and_sha256,
     resolve_output_path,
     safe_remove_output,
 )
@@ -110,11 +111,30 @@ def test_safe_remove_deletes_file_and_empty_folder_only(tmp_path: Path) -> None:
     paper_dir.mkdir(parents=True)
     pdf = paper_dir / "Sample Paper.pdf"
     pdf.write_bytes(b"%PDF-1.4")
+    size, digest = file_size_and_sha256(pdf)
 
-    assert safe_remove_output(dest, "Sample Paper/Sample Paper.pdf", dry_run=True) is True
+    assert (
+        safe_remove_output(
+            dest,
+            "Sample Paper/Sample Paper.pdf",
+            expected_size=size,
+            expected_sha256=digest,
+            dry_run=True,
+        )
+        is True
+    )
     assert pdf.exists()
 
-    assert safe_remove_output(dest, "Sample Paper/Sample Paper.pdf", dry_run=False) is True
+    assert (
+        safe_remove_output(
+            dest,
+            "Sample Paper/Sample Paper.pdf",
+            expected_size=size,
+            expected_sha256=digest,
+            dry_run=False,
+        )
+        is True
+    )
     assert not pdf.exists()
     assert not paper_dir.exists()
     assert dest.exists()
@@ -128,13 +148,58 @@ def test_safe_remove_keeps_nonempty_folder(tmp_path: Path) -> None:
     extra = paper_dir / "notes.md"
     pdf.write_bytes(b"%PDF-1.4")
     extra.write_text("keep me", encoding="utf-8")
+    size, digest = file_size_and_sha256(pdf)
 
-    assert safe_remove_output(dest, "Sample Paper/Sample Paper.pdf") is True
+    assert (
+        safe_remove_output(
+            dest,
+            "Sample Paper/Sample Paper.pdf",
+            expected_size=size,
+            expected_sha256=digest,
+        )
+        is True
+    )
     assert not pdf.exists()
     assert extra.exists()
+    assert paper_dir.is_dir()
 
 
-def test_resolve_rejects_symlink_escape(tmp_path: Path) -> None:
+def test_safe_remove_refuses_tampered_file_or_missing_metadata(tmp_path: Path) -> None:
+    dest = tmp_path / "reading" / "papers"
+    paper_dir = dest / "Original Paper"
+    paper_dir.mkdir(parents=True)
+    pdf = paper_dir / "Original Paper.pdf"
+    pdf.write_bytes(b"%PDF-1.4 original")
+    size, digest = file_size_and_sha256(pdf)
+
+    # Missing size/sha256 refuses deletion.
+    with pytest.raises(SafetyError, match="missing recorded"):
+        safe_remove_output(dest, "Original Paper/Original Paper.pdf")
+    assert pdf.exists()
+
+    # Wrong size refuses deletion.
+    with pytest.raises(SafetyError, match="size mismatch"):
+        safe_remove_output(
+            dest,
+            "Original Paper/Original Paper.pdf",
+            expected_size=size + 1,
+            expected_sha256=digest,
+        )
+    assert pdf.exists()
+
+    # Same size, different contents (sha256 mismatch) refuses deletion.
+    pdf.write_bytes(b"%PDF-1.4 TAMPERED")
+    with pytest.raises(SafetyError, match="sha256 mismatch"):
+        safe_remove_output(
+            dest,
+            "Original Paper/Original Paper.pdf",
+            expected_size=size,
+            expected_sha256=digest,
+        )
+    assert pdf.read_bytes() == b"%PDF-1.4 TAMPERED"
+
+
+def test_resolve_rejects_symlink_escape_and_symlink_dir(tmp_path: Path) -> None:
     dest = tmp_path / "reading" / "papers"
     dest.mkdir(parents=True)
     outside = tmp_path / "secret.pdf"
@@ -149,3 +214,13 @@ def test_resolve_rejects_symlink_escape(tmp_path: Path) -> None:
         resolve_output_path(dest, "Evil/Evil.pdf")
     assert outside.exists()
     assert stat.S_ISLNK(os.lstat(link).st_mode)
+
+    # Intermediate symlink directory inside dest pointing to another folder inside dest.
+    real_dir = dest / "Real Paper"
+    real_dir.mkdir()
+    (real_dir / "Real Paper.pdf").write_bytes(b"%PDF-1.4")
+    dir_link = dest / "Alias Paper"
+    dir_link.symlink_to(real_dir)
+
+    with pytest.raises(SafetyError, match="symlink"):
+        resolve_output_path(dest, "Alias Paper/Real Paper.pdf")

@@ -625,3 +625,49 @@ def test_case_only_title_update_preserves_pdf(tmp_path: Path) -> None:
         assert (dest / "Sample Title" / "Sample Title.pdf").read_bytes() == b"%PDF-case"
     finally:
         _chmod_tree(source, 0o700, 0o600)
+
+
+def test_tampered_state_or_modified_output_is_not_deleted(tmp_path: Path) -> None:
+    source, dest, state_path = _make_readonly_fixture(tmp_path)
+    _write_zip(source, "SAFE0001", {"Paper One.pdf": b"%PDF-1.4 paper one"}, prop_hash="h1")
+    _write_zip(source, "KEEP0002", {"Paper Two.pdf": b"%PDF-1.4 paper two"}, prop_hash="h2")
+
+    try:
+        _chmod_tree(source, 0o555, 0o444)
+        r1 = sync_library(source, dest, state_path=state_path)
+        assert r1.copied == 2
+
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        assert state["entries"]["SAFE0001"]["output_size"] == len(b"%PDF-1.4 paper one")
+        assert len(state["entries"]["SAFE0001"]["output_sha256"]) == 64
+
+        # Place an unrelated file in dest and tamper state to point SAFE0001 at it.
+        unrelated_dir = dest / "User Notes"
+        unrelated_dir.mkdir()
+        unrelated_file = unrelated_dir / "important.txt"
+        unrelated_file.write_text("do not delete me", encoding="utf-8")
+
+        state["entries"]["SAFE0001"]["output_path"] = "User Notes/important.txt"
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+
+        # Remove SAFE0001 from source; sync must refuse to delete important.txt and report an error.
+        _chmod_tree(source, 0o700, 0o600)
+        (source / "SAFE0001.zip").unlink()
+        (source / "SAFE0001.prop").unlink()
+        _chmod_tree(source, 0o555, 0o444)
+
+        err = io.StringIO()
+        r2 = sync_library(
+            source,
+            dest,
+            state_path=state_path,
+            allow_mass_delete=True,
+            err=err,
+        )
+        assert r2.removed == 0
+        assert r2.errors == 1
+        assert "SAFE0001" in err.getvalue()
+        assert unrelated_file.read_text(encoding="utf-8") == "do not delete me"
+        assert (dest / "Paper One" / "Paper One.pdf").read_bytes() == b"%PDF-1.4 paper one"
+    finally:
+        _chmod_tree(source, 0o700, 0o600)
