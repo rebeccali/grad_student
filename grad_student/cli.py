@@ -54,6 +54,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print planned copies, updates, and removals without writing anything.",
     )
+    sync_parser.add_argument(
+        "--allow-mass-delete",
+        action="store_true",
+        help="Allow removing more than 10 copies or 20%% of tracked copies in one run (still refuses if source has zero zips).",
+    )
 
     return parser
 
@@ -85,6 +90,7 @@ def main(
                 dest=dest,
                 state_path=state_path,
                 dry_run=args.dry_run,
+                allow_mass_delete=args.allow_mass_delete,
                 zotero_client=zotero_client,
                 out=stdout,
                 err=stderr,

@@ -178,13 +178,13 @@ def test_first_run_second_run_changed_hash_and_removal(tmp_path: Path) -> None:
         untouched = tmp_path / "reading" / "keep.txt"
         untouched.write_text("safe", encoding="utf-8")
 
-        # Remove KEY00001 from source.
+        # Remove KEY00001 from source (1 of 1 tracked PDF exceeds 20%, so allow_mass_delete is required).
         _chmod_tree(source, 0o700, 0o600)
         (source / "KEY00001.zip").unlink()
         (source / "KEY00001.prop").unlink()
         _chmod_tree(source, 0o555, 0o444)
 
-        report4 = sync_library(source, dest, state_path=state_path)
+        report4 = sync_library(source, dest, state_path=state_path, allow_mass_delete=True)
         assert report4.copied == 0
         assert report4.removed == 1
         assert report4.non_pdf_zips == 1
@@ -195,6 +195,114 @@ def test_first_run_second_run_changed_hash_and_removal(tmp_path: Path) -> None:
         state_data = json.loads(state_path.read_text(encoding="utf-8"))
         assert "KEY00001" not in state_data["entries"]
         assert "KEY00002" in state_data["entries"]
+    finally:
+        _chmod_tree(source, 0o700, 0o600)
+
+
+def test_mass_deletion_guard_zero_zips_ratio_and_cap(tmp_path: Path) -> None:
+    source, dest, state_path = _make_readonly_fixture(tmp_path)
+    # Create 5 PDFs so removing 1 is 20% (allowed) and removing 2 is 40% (refused).
+    for idx in range(1, 6):
+        _write_zip(
+            source,
+            f"PDF0000{idx}",
+            {f"Paper {idx}.pdf": f"%PDF-1.4 #{idx}".encode("ascii")},
+            prop_hash=f"h-{idx}",
+        )
+
+    try:
+        _chmod_tree(source, 0o555, 0o444)
+        r_init = sync_library(source, dest, state_path=state_path)
+        assert r_init.copied == 5
+
+        # Remove 2 of 5 (40% > 20%): must be refused and print held-back paths.
+        _chmod_tree(source, 0o700, 0o600)
+        for idx in (4, 5):
+            (source / f"PDF0000{idx}.zip").unlink()
+            (source / f"PDF0000{idx}.prop").unlink()
+        _chmod_tree(source, 0o555, 0o444)
+
+        err = io.StringIO()
+        r_refused = sync_library(source, dest, state_path=state_path, err=err)
+        assert r_refused.removed == 0
+        assert r_refused.errors == 1
+        assert len(r_refused.held_back) == 2
+        assert "HOLD BACK PDF00004" in err.getvalue()
+        assert "HOLD BACK PDF00005" in err.getvalue()
+        assert (dest / "Paper 4" / "Paper 4.pdf").is_file()
+        assert (dest / "Paper 5" / "Paper 5.pdf").is_file()
+
+        # Re-running with allow_mass_delete=True performs the 2 removals.
+        r_allowed = sync_library(source, dest, state_path=state_path, allow_mass_delete=True)
+        assert r_allowed.removed == 2
+        assert r_allowed.errors == 0
+        assert not (dest / "Paper 4" / "Paper 4.pdf").exists()
+        assert not (dest / "Paper 5" / "Paper 5.pdf").exists()
+
+        # Empty source (0 zips): NEVER delete anything even with allow_mass_delete=True.
+        _chmod_tree(source, 0o700, 0o600)
+        for idx in (1, 2, 3):
+            (source / f"PDF0000{idx}.zip").unlink()
+            (source / f"PDF0000{idx}.prop").unlink()
+        _chmod_tree(source, 0o555, 0o444)
+
+        err_empty = io.StringIO()
+        r_empty = sync_library(
+            source,
+            dest,
+            state_path=state_path,
+            allow_mass_delete=True,
+            err=err_empty,
+        )
+        assert r_empty.removed == 0
+        assert r_empty.errors == 1
+        assert len(r_empty.held_back) == 3
+        assert "zero .zip files" in err_empty.getvalue()
+        for idx in (1, 2, 3):
+            assert (dest / f"Paper {idx}" / f"Paper {idx}.pdf").is_file()
+    finally:
+        _chmod_tree(source, 0o700, 0o600)
+
+
+def test_mass_deletion_guard_absolute_cap_of_10(tmp_path: Path) -> None:
+    source, dest, state_path = _make_readonly_fixture(tmp_path)
+    # 60 tracked PDFs: 20% is 12, so absolute cap of 10 is smaller.
+    for idx in range(1, 61):
+        _write_zip(
+            source,
+            f"CAP{idx:05d}",
+            {f"Volume {idx:02d}.pdf": f"%PDF-{idx}".encode("ascii")},
+            prop_hash=f"cap-{idx}",
+        )
+
+    try:
+        _chmod_tree(source, 0o555, 0o444)
+        assert sync_library(source, dest, state_path=state_path).copied == 60
+
+        # Remove 11 of 60 (18.3% <= 20%, but 11 > 10): must refuse without allow_mass_delete.
+        _chmod_tree(source, 0o700, 0o600)
+        for idx in range(50, 61):
+            (source / f"CAP{idx:05d}.zip").unlink()
+            (source / f"CAP{idx:05d}.prop").unlink()
+        _chmod_tree(source, 0o555, 0o444)
+
+        err = io.StringIO()
+        r_refused = sync_library(source, dest, state_path=state_path, err=err)
+        assert r_refused.removed == 0
+        assert r_refused.errors == 1
+        assert len(r_refused.held_back) == 11
+        assert (dest / "Volume 60" / "Volume 60.pdf").is_file()
+
+        # Restoring 1 (so only 10 are removed, <= min(10, 12)) succeeds without flag.
+        _chmod_tree(source, 0o700, 0o600)
+        _write_zip(source, "CAP00050", {"Volume 50.pdf": b"%PDF-50"}, prop_hash="cap-50")
+        _chmod_tree(source, 0o555, 0o444)
+
+        r_ok = sync_library(source, dest, state_path=state_path)
+        assert r_ok.removed == 10
+        assert r_ok.errors == 0
+        assert (dest / "Volume 50" / "Volume 50.pdf").is_file()
+        assert not (dest / "Volume 60" / "Volume 60.pdf").exists()
     finally:
         _chmod_tree(source, 0o700, 0o600)
 

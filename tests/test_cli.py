@@ -112,3 +112,57 @@ def test_cli_module_invocation_dry_run_and_real_sync(tmp_path: Path) -> None:
         assert (tmp_path / "reading" / ".grad_student" / "sync-state.json").is_file()
     finally:
         _chmod_tree(source, 0o700, 0o600)
+
+
+def test_cli_allow_mass_delete_flag(tmp_path: Path) -> None:
+    source = tmp_path / "ro_src"
+    _create_fixture(source)
+    # Add a second zip (non-PDF) so source isn't empty after removing CLI00001.
+    with zipfile.ZipFile(source / "SNAP0001.zip", "w") as zf:
+        zf.writestr("index.html", b"<html></html>")
+    (source / "SNAP0001.prop").write_text(
+        '<properties version="1"><mtime>1</mtime><hash>snap-h</hash></properties>',
+        encoding="utf-8",
+    )
+    dest = tmp_path / "reading" / "papers"
+    no_env = tmp_path / "missing.env"
+
+    try:
+        _chmod_tree(source, 0o555, 0o444)
+        assert main(["sync", "--source", str(source), "--dest", str(dest), "--zotero-env", str(no_env)], out=io.StringIO(), err=io.StringIO()) == 0
+
+        _chmod_tree(source, 0o700, 0o600)
+        (source / "CLI00001.zip").unlink()
+        (source / "CLI00001.prop").unlink()
+        _chmod_tree(source, 0o555, 0o444)
+
+        err1 = io.StringIO()
+        code1 = main(
+            ["sync", "--source", str(source), "--dest", str(dest), "--zotero-env", str(no_env)],
+            out=io.StringIO(),
+            err=err1,
+        )
+        assert code1 == 1
+        assert "HOLD BACK CLI00001" in err1.getvalue()
+        assert (dest / "Shannon - Information Theory" / "Shannon - Information Theory.pdf").is_file()
+
+        out2 = io.StringIO()
+        code2 = main(
+            [
+                "sync",
+                "--source",
+                str(source),
+                "--dest",
+                str(dest),
+                "--zotero-env",
+                str(no_env),
+                "--allow-mass-delete",
+            ],
+            out=out2,
+            err=io.StringIO(),
+        )
+        assert code2 == 0
+        assert "removed: 1" in out2.getvalue()
+        assert not (dest / "Shannon - Information Theory" / "Shannon - Information Theory.pdf").exists()
+    finally:
+        _chmod_tree(source, 0o700, 0o600)

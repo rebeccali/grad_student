@@ -26,6 +26,8 @@ from .zotero_api import ZoteroAPIError, ZoteroClient, ZoteroMetadata
 
 STATE_VERSION = 1
 MAX_TITLE_BYTES = 150
+MAX_REMOVALS_ABS = 10
+MAX_REMOVALS_RATIO_DENOM = 5  # 1/5 == 20%
 _CONTROL_AND_SEP_RE = re.compile(r"[\x00-\x1f\x7f/\\]+")
 _WHITESPACE_RE = re.compile(r"\s+")
 
@@ -57,6 +59,7 @@ class SyncReport:
     errors: int = 0
     actions: List[str] = field(default_factory=list)
     error_messages: List[str] = field(default_factory=list)
+    held_back: List[str] = field(default_factory=list)
 
     def format_summary(self, dry_run: bool = False) -> str:
         header = "Sync summary (dry run):" if dry_run else "Sync summary:"
@@ -69,6 +72,8 @@ class SyncReport:
             f"  non-PDF zips: {self.non_pdf_zips}",
             f"  errors: {self.errors}",
         ]
+        if self.held_back:
+            lines.append(f"  held back: {len(self.held_back)}")
         return "\n".join(lines)
 
 
@@ -310,11 +315,22 @@ def _strip_pdf_suffix(filename: str) -> str:
     return filename
 
 
+def _exceeds_mass_delete_limit(remove_count: int, tracked_count: int) -> bool:
+    """Return True if *remove_count* exceeds min(10, 20% of tracked_count)."""
+    if remove_count <= 0:
+        return False
+    return (
+        remove_count > MAX_REMOVALS_ABS
+        or remove_count * MAX_REMOVALS_RATIO_DENOM > tracked_count
+    )
+
+
 def sync_library(
     source: Path,
     dest: Path,
     state_path: Optional[Path] = None,
     dry_run: bool = False,
+    allow_mass_delete: bool = False,
     zotero_client: Optional[ZoteroClient] = None,
     out: Optional[TextIO] = None,
     err: Optional[TextIO] = None,
@@ -331,6 +347,7 @@ def sync_library(
     state = load_state(resolved_state_path)
     old_entries: Dict[str, Dict[str, Any]] = dict(state.get("entries", {}))
     new_entries: Dict[str, Dict[str, Any]] = {}
+    used_folders: Dict[str, str] = {}
     report = SyncReport()
 
     # Discover current <KEY>.zip attachments in source (top-level only).
@@ -341,12 +358,56 @@ def sync_library(
     )
     current_key_set = set(current_keys)
 
-    # 1. Remove outputs for keys whose zip has disappeared.
-    for old_key in sorted(old_entries.keys()):
-        if old_key in current_key_set:
-            continue
-        old_entry = old_entries[old_key]
-        if old_entry.get("kind") == "pdf" and old_entry.get("output_path"):
+    # 1. Remove outputs for keys whose zip has disappeared, with mass-deletion protection.
+    tracked_pdf_count = sum(
+        1
+        for entry in old_entries.values()
+        if entry.get("kind") == "pdf" and entry.get("output_path")
+    )
+    disappeared_keys = [k for k in sorted(old_entries.keys()) if k not in current_key_set]
+    pending_pdf_removals: List[Tuple[str, Dict[str, Any]]] = [
+        (k, old_entries[k])
+        for k in disappeared_keys
+        if old_entries[k].get("kind") == "pdf" and old_entries[k].get("output_path")
+    ]
+
+    hold_back_reason: Optional[str] = None
+    if not current_keys and disappeared_keys:
+        if pending_pdf_removals:
+            hold_back_reason = (
+                f"Refusing to remove {len(pending_pdf_removals)} tracked PDF(s): "
+                f"source lists zero .zip files ({source})."
+            )
+        else:
+            # Preserve non-PDF state entries too when source lists zero zips.
+            for old_key in disappeared_keys:
+                new_entries[old_key] = old_entries[old_key]
+    elif pending_pdf_removals and not allow_mass_delete and _exceeds_mass_delete_limit(
+        len(pending_pdf_removals), tracked_pdf_count
+    ):
+        hold_back_reason = (
+            f"Refusing to remove {len(pending_pdf_removals)} of {tracked_pdf_count} tracked PDF(s) "
+            f"(exceeds limit of {MAX_REMOVALS_ABS} copies or 20% of tracked copies; "
+            f"pass --allow-mass-delete to override)."
+        )
+
+    if hold_back_reason is not None:
+        report.errors += 1
+        report.error_messages.append(hold_back_reason)
+        print(f"ERROR: {hold_back_reason}", file=stderr)
+        for old_key in disappeared_keys:
+            old_entry = old_entries[old_key]
+            new_entries[old_key] = old_entry
+            if old_entry.get("kind") == "pdf" and old_entry.get("output_path"):
+                stored_output = str(old_entry["output_path"])
+                held_msg = f"HOLD BACK {old_key}: {dest / stored_output}"
+                report.held_back.append(held_msg)
+                print(f"  {held_msg}", file=stderr)
+                old_folder = old_entry.get("folder_name") or Path(stored_output).parent.name
+                if old_folder:
+                    used_folders[str(old_folder).casefold()] = old_key
+    else:
+        for old_key, old_entry in pending_pdf_removals:
             stored_output = str(old_entry["output_path"])
             try:
                 existed = safe_remove_output(dest, stored_output, dry_run=dry_run)
@@ -357,6 +418,9 @@ def sync_library(
                 print(msg, file=stderr)
                 # Preserve entry so unsafe state isn't silently dropped.
                 new_entries[old_key] = old_entry
+                old_folder = old_entry.get("folder_name") or Path(stored_output).parent.name
+                if old_folder:
+                    used_folders[str(old_folder).casefold()] = old_key
                 continue
             if existed:
                 report.removed += 1
@@ -367,7 +431,6 @@ def sync_library(
 
     # 2. Read prop hashes and identify unchanged entries so their folder names stay reserved.
     prop_infos: Dict[str, PropInfo] = {}
-    used_folders: Dict[str, str] = {}
     to_process: List[str] = []
 
     for key in current_keys:

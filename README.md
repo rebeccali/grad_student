@@ -29,7 +29,8 @@ python3 -m grad_student sync --source /path/to/zotero-webdav --dest ~/reading/pa
 
 - **Destination (`--dest`):** defaults to `~/reading/papers`, writing one folder per paper (`~/reading/papers/<Title>/<Title>.pdf`) so readers like Kavita group files cleanly. We use `~/reading/` instead of `~/library/` so nothing ever lands inside macOS's case-insensitive `~/Library/`.
 - **State file (`--state`):** defaults to `<dest>/../.grad_student/sync-state.json` (`~/reading/.grad_student/sync-state.json` for the default destination). Tracks each attachment key's `.prop` hash, output path, title, raw zip filename bytes, and optional Zotero metadata.
-- **Read-only safety:** `sync` refuses to run with a non-zero exit if `--source` or any file inside it is writable by the current user, opens zips read-only, and never deletes anything outside `--dest`.
+- **Read-only safety:** `sync` refuses to run with a non-zero exit if `--source` or any file inside it is writable by the current user, opens zips read-only, verifies output size/SHA-256 before removing any file, and never deletes anything outside `--dest`.
+- **Mass-deletion guard:** `sync` refuses to remove more than 10 copies or 20% of tracked copies (whichever is smaller) in a single run unless `--allow-mass-delete` is passed, and never deletes anything when `--source` lists zero `.zip` files.
 - **Incremental behavior:** unchanged `.prop` hashes are skipped; changed hashes re-extract; removed zips delete only the synced copy under `--dest`; non-PDF zips (such as web snapshots) are skipped and counted in the summary.
 - **Title sanitization and collisions:** titles are sanitized for cross-platform filenames (no `/`, `:`, or leading `.`; at most 150 UTF-8 bytes), and collisions append ` [<KEY>]`.
 
