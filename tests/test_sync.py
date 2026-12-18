@@ -144,6 +144,7 @@ def test_first_run_second_run_changed_hash_and_removal(tmp_path: Path) -> None:
 
         pdf_out = dest / "Turing - Computing Machinery" / "Turing - Computing Machinery.pdf"
         assert pdf_out.read_bytes() == b"%PDF-1.4 v1"
+        assert (pdf_out.stat().st_mode & 0o777) == 0o644
         assert state_path.is_file()
 
         # Second run with no changes copies 0 and skips 1.

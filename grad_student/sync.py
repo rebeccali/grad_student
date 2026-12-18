@@ -272,6 +272,7 @@ def _extract_pdf_atomically(
             shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
             dst_fh.flush()
             os.fsync(dst_fh.fileno())
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, target_path)
     except Exception:
         try:
