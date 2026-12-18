@@ -7,6 +7,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -441,7 +442,7 @@ class ZoteroClient:
                 names.append(data["name"])
                 current = data.get("parentCollection")
             if not current:
-                paths[key] = "/".join(reversed(names))
+                paths[key] = unicodedata.normalize("NFC", "/".join(reversed(names)))
         return paths
 
     def lookup_attachment_metadata(self, attachment_key: str) -> Optional[ZoteroMetadata]:
