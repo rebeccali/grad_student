@@ -22,7 +22,7 @@ Usage:
 
 Options:
   --bib <path>       Local Better BibTeX auto-exported .bib file (read-only)
-  --remote <spec>    Destination in explicit user@host:/absolute/path form
+  --remote <spec>    Destination in user@host:/.../reading/zotero_lib.bib form
   --log <path>       Log file path (default: ~/Library/Logs/grad_student-bib-push.log)
   --no-load          Install files without loading via launchctl
   -h, --help         Show this help message
@@ -79,8 +79,10 @@ if [[ ! -f "$BIB_PATH" ]]; then
   exit 2
 fi
 
-if [[ ! "$REMOTE_SPEC" =~ ^[^@/:]+@[^@/:]+:/.* ]]; then
-  echo "Error: --remote must use explicit user@host:/absolute/path format (got: ${REMOTE_SPEC})" >&2
+# Allow only literal path characters, including when scp uses a remote shell.
+REMOTE_PATTERN="^[a-zA-Z0-9_][a-zA-Z0-9_.-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*:/([a-zA-Z0-9_.-]+/)*reading/zotero_lib[.]bib$"
+if [[ ! "$REMOTE_SPEC" =~ $REMOTE_PATTERN || "${REMOTE_SPEC#*:}" == *..* ]]; then
+  echo "Error: --remote must use user@host:/absolute/path ending in /reading/zotero_lib.bib, with no spaces, quotes, shell metacharacters or double dots" >&2
   exit 2
 fi
 

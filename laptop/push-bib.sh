@@ -55,8 +55,10 @@ if [[ -z "$SOURCE_PATH" || -z "$REMOTE_SPEC" ]]; then
   exit 2
 fi
 
-if [[ ! "$REMOTE_SPEC" =~ ^[^@/:]+@[^@/:]+:/.* ]]; then
-  log_msg "ERROR" "remote must have explicit user@host:/absolute/path format (got: ${REMOTE_SPEC})"
+# Allow only literal path characters, including when scp uses a remote shell.
+REMOTE_PATTERN="^[a-zA-Z0-9_][a-zA-Z0-9_.-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*:/([a-zA-Z0-9_.-]+/)*reading/zotero_lib[.]bib$"
+if [[ ! "$REMOTE_SPEC" =~ $REMOTE_PATTERN || "${REMOTE_SPEC#*:}" == *..* ]]; then
+  log_msg "ERROR" "remote must use user@host:/absolute/path ending in /reading/zotero_lib.bib, with no spaces, quotes, shell metacharacters or double dots"
   exit 2
 fi
 
@@ -74,11 +76,6 @@ REMOTE_TARGET="${REMOTE_SPEC%%:*}"
 REMOTE_PATH="${REMOTE_SPEC#*:}"
 REMOTE_DIR="$(dirname "$REMOTE_PATH")"
 REMOTE_BASE="$(basename "$REMOTE_PATH")"
-
-if [[ "$REMOTE_PATH" == *"'"* || "$REMOTE_PATH" == *$'\n'* ]]; then
-  log_msg "ERROR" "remote path contains unsupported characters"
-  exit 2
-fi
 
 REMOTE_TMP="${REMOTE_DIR}/.${REMOTE_BASE}.tmp.$$.$(date +%s)"
 

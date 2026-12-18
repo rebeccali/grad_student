@@ -7,6 +7,8 @@ import plistlib
 import subprocess
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INSTALL_SCRIPT = REPO_ROOT / "laptop" / "install-laptop.sh"
 PUSH_SCRIPT = REPO_ROOT / "laptop" / "push-bib.sh"
@@ -60,7 +62,23 @@ def test_install_laptop_renders_valid_plist_and_is_idempotent(tmp_path: Path) ->
     ]
 
 
-def test_install_and_push_reject_remote_without_explicit_user_and_abs_path(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "remote",
+    [
+        "host.local:/Users/agent/reading/zotero_lib.bib",
+        "-agent@host.local:/Users/agent/reading/zotero_lib.bib",
+        "agent@host.local:reading/zotero_lib.bib",
+        "agent@host.local:/Users/agent/reading/other.bib",
+        "agent@host.local:/Users/agent/zotero_lib.bib",
+        "agent@host.local:/Users/../reading/zotero_lib.bib",
+        "agent@host.local:/Users/has space/reading/zotero_lib.bib",
+        "agent@host.local:/Users/has\"quote/reading/zotero_lib.bib",
+        "agent@host.local:/Users/has;semicolon/reading/zotero_lib.bib",
+        "agent@host.local:/Users/has*glob/reading/zotero_lib.bib",
+        "agent@host.local:/Users/agent/reading/zotero_lib.bib\n",
+    ],
+)
+def test_install_and_push_reject_invalid_remote(tmp_path: Path, remote: str) -> None:
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     bib_file = tmp_path / "sample_lib.bib"
@@ -75,7 +93,7 @@ def test_install_and_push_reject_remote_without_explicit_user_and_abs_path(tmp_p
             "--bib",
             str(bib_file),
             "--remote",
-            "mini:/Users/agent/reading/zotero_lib.bib",
+            remote,
             "--no-load",
         ],
         env=env,
@@ -92,7 +110,7 @@ def test_install_and_push_reject_remote_without_explicit_user_and_abs_path(tmp_p
             "--source",
             str(bib_file),
             "--remote",
-            "mini:/Users/agent/reading/zotero_lib.bib",
+            remote,
             "--log",
             str(tmp_path / "push.log"),
         ],
@@ -102,3 +120,4 @@ def test_install_and_push_reject_remote_without_explicit_user_and_abs_path(tmp_p
         check=False,
     )
     assert bad_push.returncode == 2
+    assert "ending in /reading/zotero_lib.bib" in (tmp_path / "push.log").read_text()
