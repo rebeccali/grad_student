@@ -103,6 +103,8 @@ def utc_now():
 def open_db(path, *, create=False):
     """Open an existing database, or initialize a new one for sync."""
     path = path.expanduser().resolve()
+    if create:
+        path.parent.mkdir(parents=True, exist_ok=True)
     mode = "rwc" if create else "rw"
     db = sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=10)
     try:
