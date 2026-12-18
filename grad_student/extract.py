@@ -44,6 +44,7 @@ def read_page(page, paper_id, page_number):
         text = unicodedata.normalize("NFC", LINE_HYPHEN.sub("", block[4]).strip())
         if not text:
             continue
+        text.encode("utf-8")  # Fail the page before opening a SQLite transaction.
         caption = CAPTION.match(text)
         if caption:
             label = caption.group(1)
@@ -56,13 +57,14 @@ def read_page(page, paper_id, page_number):
         else:
             paragraphs.append(text)
     try:
-        label = page.get_label()
+        label = unicodedata.normalize("NFC", page.get_label() or "").strip() or None
+        if label is not None:
+            label.encode("utf-8")
     except (IndexError, RuntimeError, ValueError):
         # Damaged page-label metadata does not prevent extracting the page text.
         label = None
     return (
-        (paper_id, page_number, unicodedata.normalize("NFC", label) if label else None,
-         "\n\n".join(paragraphs)),
+        (paper_id, page_number, label, "\n\n".join(paragraphs)),
         figures,
     )
 
