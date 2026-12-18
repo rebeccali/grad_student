@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, TextIO, Tuple
 
 from .bibtex import AttachmentCitekeys, IncompleteBibTeXError, read_attachment_citekeys
+from .db import DB_NAME
+from .papers import write_papers
 from .pdf_metadata import (
     MetadataWriteError,
     PaperMetadata,
@@ -620,6 +622,13 @@ def sync_library(
     # Always enforce source read-only safety first (even on dry-run).
     assert_source_read_only(source, dest=dest)
     assert_source_read_only(source, dest=resolved_state_path.parent)
+    db_path = dest.resolve().parent / DB_NAME
+    if not dry_run:
+        assert_source_read_only(source, dest=db_path)
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            path = db_path.with_name(db_path.name + suffix)
+            if path.is_symlink() or (path.exists() and path.stat().st_nlink > 1):
+                raise SafetyError(f"Refusing to write a linked database file: {path}")
 
     pikepdf_available = is_pikepdf_available()
     warned_no_pikepdf = False
@@ -1339,5 +1348,6 @@ def sync_library(
                 "bib_mapped_entries": bib_mapped_entries,
             },
         )
+        write_papers(db_path, dest.resolve(), new_entries)
 
     return report

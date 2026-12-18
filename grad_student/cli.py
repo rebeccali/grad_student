@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Optional, Sequence, TextIO
@@ -103,7 +104,7 @@ def main(
                 out=stdout,
                 err=stderr,
             )
-        except (SafetyError, FileNotFoundError) as exc:
+        except (SafetyError, OSError, sqlite3.Error) as exc:
             print(f"Error: {exc}", file=stderr)
             return 2
 
