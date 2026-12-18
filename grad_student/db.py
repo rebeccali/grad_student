@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS passages (
 );
 CREATE TABLE IF NOT EXISTS index_runs (
     paper_id TEXT PRIMARY KEY NOT NULL REFERENCES papers ON DELETE CASCADE,
-    extraction_finished_at TEXT NOT NULL
+    source_digest TEXT NOT NULL
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS passages_fts USING fts5(
     text, content='passages', content_rowid='passage_id', tokenize='porter unicode61'
