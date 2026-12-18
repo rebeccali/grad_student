@@ -42,7 +42,7 @@ Q ──► [agent] 0. rewrite: kind + 2–4 phrasings + one "a matching passage
 ### Database and indexing (CLI)
 
 - **`papers` table:** the sync writes it, as the interface says. Today it keeps records in a JSON state file.
-- **Passages:** split each page into overlapping passages of about 250 words, never crossing pages. Store them in `passages(passage_id, paper_id, page, ordinal, text)`. Figure captions become their own passages.
+- **Passages:** split each page into overlapping passages of about 250 words, never crossing pages. Store them in `passages(passage_id, paper_id, page, ordinal, kind, text)`. Figure captions become their own passages.
 - **Keyword index:** FTS5 over passages and captions, ranked with BM25.
 - **Meaning index:**
   - A local embedding model runs once per passage when a paper is (re)extracted. Candidates are `BAAI/bge-small-en-v1.5` or `nomic-embed-text-v1.5`, through `fastembed` (ONNX, so no PyTorch).

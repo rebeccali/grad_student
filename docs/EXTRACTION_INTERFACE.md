@@ -19,9 +19,9 @@ This is the contract between the **extractor** (the owner builds it) and the res
 |---|---|---|
 | `papers` | sync | read only |
 | `extraction_runs`, `pages`, `figures` | extractor | read only |
-| `pages_fts`, plus anything search adds later (chunks, embeddings) | search | read only |
+| `passages`, `passages_fts`, `index_runs`, plus later search indexes | search | read only |
 
-- Each tool writes only its own tables. Search rebuilds its index from `pages`, so the extractor never touches it.
+- Each tool writes only its own tables. Search rebuilds its index from `pages` and `figures.caption`, so the extractor never touches it.
 
 ## `papers` (written by sync)
 
