@@ -295,7 +295,12 @@ def write_pdf_metadata(
             xmp_stream.Type = pikepdf.Name("/Metadata")
             xmp_stream.Subtype = pikepdf.Name("/XML")
             pdf.Root.Metadata = xmp_stream
-            pdf.save(tmp_path)
+            # Disable PDF 1.5+ object/xref streams so Kavita's PdfMetadataExtractor
+            # can always read /Root -> /Metadata and /Info without falling back to filename parsing.
+            pdf.save(
+                tmp_path,
+                object_stream_mode=pikepdf.ObjectStreamMode.disable,
+            )
 
         os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, pdf_path)

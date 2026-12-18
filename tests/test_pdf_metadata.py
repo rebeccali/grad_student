@@ -583,3 +583,27 @@ def test_write_pdf_metadata_returns_none_when_pikepdf_missing(tmp_path: Path) ->
     with patch("builtins.__import__", side_effect=fake_import):
         result = write_pdf_metadata(pdf_path, PaperMetadata(title="Sample"))
     assert result is None
+
+
+@requires_pikepdf
+def test_write_pdf_metadata_disables_object_and_xref_streams_for_kavita(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "objstm.pdf"
+    pdf = pikepdf.Pdf.new()
+    pdf.add_blank_page(page_size=(200, 200))
+    pdf.save(pdf_path, object_stream_mode=pikepdf.ObjectStreamMode.generate)
+    assert b"/XRef" in pdf_path.read_bytes()
+
+    result = write_pdf_metadata(
+        pdf_path,
+        PaperMetadata(
+            title="Global Climate Model 2024",
+            authors=["Ada Lovelace"],
+            year="2024",
+            series="Global Climate Model 2024",
+        ),
+    )
+    assert result is not None
+    raw = pdf_path.read_bytes()
+    assert b"/Type /XRef" not in raw and b"/Type/XRef" not in raw
+    assert b"/Type /ObjStm" not in raw and b"/Type/ObjStm" not in raw
+    assert _read_embedded_metadata(pdf_path)["calibre_series"] == "Global Climate Model 2024"
