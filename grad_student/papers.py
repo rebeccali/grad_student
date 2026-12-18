@@ -44,10 +44,12 @@ def refresh_collections(client, entries, err):
 
     unresolved = 0
     for key, entry in primaries.items():
-        keys = memberships[key]
-        if keys is not None:
-            keys = keys.union(*(memberships[alias] or set() for alias in entry.get("aliases", ())))
-        if keys is None or not keys <= paths.keys():
+        key_sets = [memberships[item] for item in (key, *entry.get("aliases", ()))]
+        if any(keys is None for keys in key_sets):
+            unresolved += 1
+            continue
+        keys = set().union(*key_sets)
+        if not keys <= paths.keys():
             unresolved += 1
             continue
         entry["collections"] = {collection: paths[collection] for collection in sorted(keys)}
