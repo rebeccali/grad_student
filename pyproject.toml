@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "grad-student"
+version = "0.1.0"
+description = "Tools for organizing a personal research library built on Zotero"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+grad-student = "grad_student.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["grad_student*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
