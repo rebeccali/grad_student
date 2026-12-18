@@ -1,0 +1,13 @@
+# Planning notes with personal details stay local
+PLAN-*.md
+
+# Never commit library content
+*.pdf
+*.zip
+*.db
+*.sqlite
+library/
+
+__pycache__/
+.venv/
+.DS_Store
