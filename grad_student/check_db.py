@@ -58,6 +58,13 @@ def check(db, root):
     if issues:
         return counts, issues
 
+    if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+        issues["database journal mode must be WAL"] = 1
+    for (path,) in db.execute("SELECT pdf_path FROM papers"):
+        pdf = Path(path)
+        if not pdf.parts or pdf.is_absolute() or ".." in pdf.parts:
+            issues["invalid paper PDF paths"] += 1
+
     for table in TABLES:
         count = sum(1 for _ in db.execute(f"PRAGMA foreign_key_check({table})"))
         if count:
