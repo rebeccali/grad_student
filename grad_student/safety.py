@@ -216,3 +216,60 @@ def safe_remove_output(
     target.unlink()
     remove_empty_paper_folder(dest, target.parent)
     return True
+
+
+def safe_move_output(
+    dest: Path,
+    old_output_path: str,
+    new_output_path: str,
+    expected_size: Optional[int] = None,
+    expected_sha256: Optional[str] = None,
+    dry_run: bool = False,
+) -> Path:
+    """Move a verified synced output PDF inside *dest* to a new folder/name.
+
+    Verifies *old_output_path* still matches *expected_size* and *expected_sha256*
+    before moving, handles case-only renames on case-insensitive filesystems
+    (such as macOS APFS), and removes the old parent folder only if empty.
+    """
+    dest_resolved = dest.resolve()
+    old_target = resolve_output_path(dest, old_output_path)
+    new_target = resolve_output_path(dest, new_output_path)
+
+    verify_tracked_output(
+        old_target,
+        expected_size=expected_size,
+        expected_sha256=expected_sha256,
+    )
+
+    if dry_run:
+        return new_target
+
+    same_file = (
+        old_target.exists()
+        and new_target.exists()
+        and os.path.samefile(old_target, new_target)
+    )
+
+    if same_file:
+        # Case-only rename on a case-insensitive filesystem (e.g. macOS APFS).
+        old_parent = old_target.parent
+        tmp_file = old_parent / f".rename-{os.getpid()}-{old_target.name}.tmp"
+        os.replace(old_target, tmp_file)
+        os.replace(tmp_file, old_parent / new_target.name)
+
+        if old_parent.name != new_target.parent.name and _is_within(old_parent, dest_resolved):
+            entries = list(old_parent.iterdir())
+            if len(entries) == 1 and entries[0].name == new_target.name:
+                tmp_dir = dest_resolved / f".rename-dir-{os.getpid()}-{old_parent.name}"
+                os.replace(old_parent, tmp_dir)
+                os.replace(tmp_dir, dest_resolved / new_target.parent.name)
+            else:
+                # Folder holds extra files; move only our PDF into a separate new folder if distinct.
+                pass
+        return resolve_output_path(dest, new_output_path)
+
+    new_target.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(old_target, new_target)
+    remove_empty_paper_folder(dest, old_target.parent)
+    return new_target

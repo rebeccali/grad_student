@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import sys
 import tempfile
 import unicodedata
@@ -20,7 +19,9 @@ from .safety import (
     SafetyError,
     assert_source_read_only,
     resolve_output_path,
+    safe_move_output,
     safe_remove_output,
+    verify_tracked_output,
 )
 from .zotero_api import ZoteroAPIError, ZoteroClient, ZoteroMetadata
 
@@ -563,42 +564,96 @@ def sync_library(
                 target_path = dest / folder_name / f"{folder_name}.pdf"
 
                 was_pdf = bool(old_entry and old_entry.get("kind") == "pdf")
-                old_rel_output = str(old_entry["output_path"]) if (was_pdf and old_entry and old_entry.get("output_path")) else None
+                old_rel_output = (
+                    str(old_entry["output_path"])
+                    if (was_pdf and old_entry and old_entry.get("output_path"))
+                    else None
+                )
+                old_size = old_entry.get("output_size") if old_entry else None
+                old_sha256 = old_entry.get("output_sha256") if old_entry else None
+                prop_unchanged = bool(
+                    was_pdf
+                    and old_entry is not None
+                    and old_entry.get("prop_hash") == prop_info.prop_hash
+                )
 
-                output_size: Optional[int] = old_entry.get("output_size") if old_entry else None
-                output_sha256: Optional[str] = old_entry.get("output_sha256") if old_entry else None
+                old_target: Optional[Path] = None
+                if old_rel_output:
+                    old_target = resolve_output_path(dest, old_rel_output)
 
-                if not dry_run:
-                    output_size, output_sha256 = _extract_pdf_atomically(zf, pdf_info, target_path)
-                    if old_rel_output and old_rel_output != rel_output:
-                        old_target = resolve_output_path(dest, old_rel_output)
-                        # Guard against case-only rename on case-insensitive filesystems (macOS APFS).
-                        same_file = (
-                            old_target.exists()
-                            and target_path.exists()
-                            and os.path.samefile(old_target, target_path)
+                output_size: Optional[int] = old_size
+                output_sha256: Optional[str] = old_sha256
+                moved_existing = False
+
+                if prop_unchanged and old_rel_output and old_target is not None and old_target.is_file():
+                    if old_rel_output != rel_output:
+                        safe_move_output(
+                            dest,
+                            old_rel_output,
+                            rel_output,
+                            expected_size=old_size,
+                            expected_sha256=old_sha256,
+                            dry_run=dry_run,
                         )
-                        if not same_file:
-                            safe_remove_output(
-                                dest,
-                                old_rel_output,
-                                expected_size=old_entry.get("output_size") if old_entry else None,
-                                expected_sha256=old_entry.get("output_sha256") if old_entry else None,
-                                dry_run=False,
+                        moved_existing = True
+                    else:
+                        # Content unchanged and target path unchanged; verify file still matches.
+                        verify_tracked_output(
+                            old_target,
+                            expected_size=old_size,
+                            expected_sha256=old_sha256,
+                        )
+                else:
+                    # Verify old superseded output before extracting a new copy so tampered
+                    # files error cleanly without leaving a duplicate behind.
+                    if old_rel_output and old_rel_output != rel_output and old_target is not None and old_target.exists():
+                        verify_tracked_output(
+                            old_target,
+                            expected_size=old_size,
+                            expected_sha256=old_sha256,
+                        )
+
+                    if not dry_run:
+                        output_size, output_sha256 = _extract_pdf_atomically(zf, pdf_info, target_path)
+                        if old_rel_output and old_rel_output != rel_output and old_target is not None:
+                            same_file = (
+                                old_target.exists()
+                                and target_path.exists()
+                                and os.path.samefile(old_target, target_path)
                             )
+                            if same_file:
+                                safe_move_output(
+                                    dest,
+                                    old_rel_output,
+                                    rel_output,
+                                    expected_size=output_size,
+                                    expected_sha256=output_sha256,
+                                    dry_run=False,
+                                )
+                            else:
+                                safe_remove_output(
+                                    dest,
+                                    old_rel_output,
+                                    expected_size=old_size,
+                                    expected_sha256=old_sha256,
+                                    dry_run=False,
+                                )
 
                 if was_pdf:
                     report.updated += 1
-                    verb = "UPDATE"
+                    verb = "MOVE" if moved_existing else "UPDATE"
                 else:
                     report.copied += 1
                     verb = "COPY"
 
-                action = f"{verb} {key}: {target_path}"
+                if moved_existing and old_rel_output:
+                    action = f"MOVE {key}: {dest / old_rel_output} -> {target_path}"
+                else:
+                    action = f"{verb} {key}: {target_path}"
                 report.actions.append(action)
                 if dry_run:
                     print(f"[dry-run] {action}", file=stdout)
-                    if old_rel_output and old_rel_output != rel_output:
+                    if not moved_existing and old_rel_output and old_rel_output != rel_output:
                         rm_action = f"REMOVE (superseded) {key}: {dest / old_rel_output}"
                         report.actions.append(rm_action)
                         print(f"[dry-run] {rm_action}", file=stdout)

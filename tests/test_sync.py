@@ -515,16 +515,28 @@ def test_adding_zotero_key_later_updates_existing_fallback_paper(tmp_path: Path)
         assert r1.copied == 1
         old_pdf = dest / "fallback_name" / "fallback_name.pdf"
         assert old_pdf.exists()
+        original_inode = old_pdf.stat().st_ino
 
-        # Later sync WITH API key moves paper to canonical title and removes old folder.
+        # Later sync WITH API key moves the existing copy (no re-extraction, no duplicate)
+        # and removes the old empty folder.
         client = ZoteroClient(ZoteroConfig(api_key="fake-key", user_id="777"))
-        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        with (
+            patch("urllib.request.urlopen", side_effect=fake_urlopen),
+            patch(
+                "grad_student.sync._extract_pdf_atomically",
+                side_effect=AssertionError("should move existing PDF instead of re-extracting"),
+            ),
+        ):
             r2 = sync_library(source, dest, state_path=state_path, zotero_client=client)
         assert r2.updated == 1
+        assert r2.copied == 0
+        assert r2.errors == 0
         assert not old_pdf.exists()
         assert not old_pdf.parent.exists()
         new_pdf = dest / "Clean Canonical Title" / "Clean Canonical Title.pdf"
         assert new_pdf.read_bytes() == b"%PDF-body"
+        assert new_pdf.stat().st_ino == original_inode
+        assert list(dest.rglob("*.pdf")) == [new_pdf]
 
         # Subsequent sync with same API key skips without calling API again.
         with patch("urllib.request.urlopen", side_effect=AssertionError("should not call API")):
@@ -532,6 +544,71 @@ def test_adding_zotero_key_later_updates_existing_fallback_paper(tmp_path: Path)
         assert r3.skipped == 1
         assert r3.copied == 0
         assert r3.updated == 0
+    finally:
+        _chmod_tree(source, 0o700, 0o600)
+
+
+def test_title_change_keeps_nonempty_old_folder_and_refuses_tampered_move(tmp_path: Path) -> None:
+    source, dest, state_path = _make_readonly_fixture(tmp_path)
+    _write_zip(source, "MOV00001", {"old_name_1.pdf": b"%PDF-move-1"}, prop_hash="hm1")
+    _write_zip(source, "MOV00002", {"old_name_2.pdf": b"%PDF-move-2"}, prop_hash="hm2")
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.close()
+
+    api_payloads = {
+        "https://api.zotero.org/users/777/items/MOV00001": {
+            "key": "MOV00001",
+            "data": {"key": "MOV00001", "itemType": "attachment", "parentItem": "PM1"},
+        },
+        "https://api.zotero.org/users/777/items/PM1": {
+            "key": "PM1",
+            "data": {"key": "PM1", "title": "Renamed Paper One"},
+        },
+        "https://api.zotero.org/users/777/items/MOV00002": {
+            "key": "MOV00002",
+            "data": {"key": "MOV00002", "itemType": "attachment", "parentItem": "PM2"},
+        },
+        "https://api.zotero.org/users/777/items/PM2": {
+            "key": "PM2",
+            "data": {"key": "PM2", "title": "Renamed Paper Two"},
+        },
+    }
+
+    def fake_urlopen(req, timeout=15.0):
+        return _FakeResp(json.dumps(api_payloads[req.full_url]).encode("utf-8"))
+
+    try:
+        _chmod_tree(source, 0o555, 0o444)
+        assert sync_library(source, dest, state_path=state_path).copied == 2
+
+        # Leave an extra note in old_name_1's folder -> folder must NOT be deleted on move.
+        extra_note = dest / "old_name_1" / "reader-notes.md"
+        extra_note.write_text("my highlights", encoding="utf-8")
+
+        # Tamper with old_name_2's PDF -> move must refuse and create no duplicate.
+        tampered = dest / "old_name_2" / "old_name_2.pdf"
+        tampered.write_bytes(b"%PDF-USER-EDITED")
+
+        client = ZoteroClient(ZoteroConfig(api_key="fake-key", user_id="777"))
+        err = io.StringIO()
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            r2 = sync_library(source, dest, state_path=state_path, zotero_client=client, err=err)
+
+        assert r2.updated == 1
+        assert r2.errors == 1
+        # MOV00001 moved cleanly while preserving extra_note in old_name_1.
+        assert (dest / "Renamed Paper One" / "Renamed Paper One.pdf").read_bytes() == b"%PDF-move-1"
+        assert not (dest / "old_name_1" / "old_name_1.pdf").exists()
+        assert extra_note.read_text(encoding="utf-8") == "my highlights"
+        # MOV00002 was left untouched with no duplicate created.
+        assert tampered.read_bytes() == b"%PDF-USER-EDITED"
+        assert not (dest / "Renamed Paper Two").exists()
+        assert "MOV00002" in err.getvalue()
     finally:
         _chmod_tree(source, 0o700, 0o600)
 
@@ -623,6 +700,8 @@ def test_case_only_title_update_preserves_pdf(tmp_path: Path) -> None:
             r2 = sync_library(source, dest, state_path=state_path, zotero_client=client)
         assert r2.updated == 1
         assert (dest / "Sample Title" / "Sample Title.pdf").read_bytes() == b"%PDF-case"
+        assert os.listdir(dest) == ["Sample Title"]
+        assert os.listdir(dest / "Sample Title") == ["Sample Title.pdf"]
     finally:
         _chmod_tree(source, 0o700, 0o600)
 
