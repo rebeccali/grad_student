@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.grad-student.bib-push</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__SCRIPT_PATH__</string>
+    <string>--source</string>
+    <string>__BIB_PATH__</string>
+    <string>--remote</string>
+    <string>__REMOTE_TARGET__</string>
+    <string>--log</string>
+    <string>__LOG_PATH__</string>
+  </array>
+  <key>WatchPaths</key>
+  <array>
+    <string>__BIB_PATH__</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>3600</integer>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardErrorPath</key>
+  <string>__LOG_PATH__</string>
+</dict>
+</plist>

@@ -50,6 +50,12 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Optional env file with ZOTERO_API_KEY and ZOTERO_USER_ID (default: {DEFAULT_ZOTERO_ENV_PATH}).",
     )
     sync_parser.add_argument(
+        "--bib",
+        type=Path,
+        default=None,
+        help="Optional Better BibTeX .bib file for citekeys (default: <dest>/../zotero_lib.bib when present).",
+    )
+    sync_parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print planned copies, updates, and removals without writing anything.",
@@ -80,6 +86,7 @@ def main(
             args.state.expanduser() if args.state is not None else default_state_path(dest)
         )
         zotero_env = args.zotero_env.expanduser()
+        bib_path = args.bib.expanduser() if args.bib is not None else None
 
         zotero_config = load_zotero_config(env_file=zotero_env)
         zotero_client = ZoteroClient(zotero_config) if zotero_config is not None else None
@@ -92,10 +99,11 @@ def main(
                 dry_run=args.dry_run,
                 allow_mass_delete=args.allow_mass_delete,
                 zotero_client=zotero_client,
+                bib_path=bib_path,
                 out=stdout,
                 err=stderr,
             )
-        except SafetyError as exc:
+        except (SafetyError, FileNotFoundError) as exc:
             print(f"Error: {exc}", file=stderr)
             return 2
 
