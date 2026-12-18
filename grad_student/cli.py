@@ -183,7 +183,9 @@ def main(
                 for name, count in issues.items():
                     print(f"{name}: {count}", file=stderr)
                 return 1 if issues else 0
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if args.command != "extract" or exc.name != "fitz":
+            raise
         print("Error: extract requires PyMuPDF (install grad-student[extract]).", file=stderr)
         return 2
     except (OSError, sqlite3.Error, ValueError) as exc:
