@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Optional, Sequence, TextIO
 
+from .db import DEFAULT_DB, open_db
 from .safety import SafetyError
 from .sync import default_state_path, sync_library
 from .zotero_api import DEFAULT_ZOTERO_ENV_PATH, ZoteroClient, load_zotero_config
@@ -67,6 +68,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow removing more than 10 copies or 20%% of tracked copies in one run (still refuses if source has zero zips).",
     )
 
+    extract_parser = subparsers.add_parser("extract", help="Extract page text and captions.")
+    extract_parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+    extract_parser.add_argument("--force", action="store_true", help="Re-extract all papers.")
+
     return parser
 
 
@@ -111,5 +116,22 @@ def main(
         print(report.format_summary(dry_run=args.dry_run), file=stdout)
         return 0 if report.errors == 0 else 1
 
-    parser.error(f"Unknown command: {args.command}")
-    return 2
+    try:
+        db_path = args.db.expanduser().resolve()
+        with open_db(db_path) as db:
+            if args.command == "extract":
+                from .extract import extract
+
+                counts = extract(db, db_path.parent, args.force)
+                detail = ", ".join(f"{key}={counts[key]}" for key in (
+                    "ok", "partial", "failed", "superseded"
+                ))
+                print(f"Extracted {sum(counts.values()) - counts['superseded']} papers ({detail})",
+                      file=stdout)
+    except ImportError:
+        print("Error: extract requires PyMuPDF (install grad-student[extract]).", file=stderr)
+        return 2
+    except (OSError, sqlite3.Error) as exc:
+        print(f"Error: {exc}", file=stderr)
+        return 2
+    return 0
