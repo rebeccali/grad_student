@@ -671,3 +671,58 @@ def test_tampered_state_or_modified_output_is_not_deleted(tmp_path: Path) -> Non
         assert (dest / "Paper One" / "Paper One.pdf").read_bytes() == b"%PDF-1.4 paper one"
     finally:
         _chmod_tree(source, 0o700, 0o600)
+
+
+def test_zip_without_prop_hashes_readonly_and_keeps_old_output_on_hash_error(
+    tmp_path: Path,
+) -> None:
+    source, dest, state_path = _make_readonly_fixture(tmp_path)
+    # Create a zip with NO .prop, plus an orphan .prop with no zip.
+    zip_path = source / "NOPROP01.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("Solo Attachment.pdf", b"%PDF-1.4 solo v1")
+    _write_prop(source, "ORPHAN99", "orphan-hash")
+
+    try:
+        _chmod_tree(source, 0o555, 0o444)
+
+        r1 = sync_library(source, dest, state_path=state_path)
+        assert r1.copied == 1
+        assert r1.errors == 0
+        pdf_out = dest / "Solo Attachment" / "Solo Attachment.pdf"
+        assert pdf_out.read_bytes() == b"%PDF-1.4 solo v1"
+
+        state1 = json.loads(state_path.read_text(encoding="utf-8"))
+        assert "NOPROP01" in state1["entries"]
+        assert "ORPHAN99" not in state1["entries"]
+        assert state1["entries"]["NOPROP01"]["prop_hash"].startswith("zip-md5:")
+
+        # Second run skips unchanged zip-without-prop.
+        r2 = sync_library(source, dest, state_path=state_path)
+        assert r2.copied == 0
+        assert r2.skipped == 1
+        assert r2.errors == 0
+
+        # If hashing the zip fails on a later run, record an error and preserve the old output.
+        err = io.StringIO()
+        with patch("grad_student.sync._md5_file", side_effect=OSError("I/O read error")):
+            r3 = sync_library(source, dest, state_path=state_path, err=err)
+        assert r3.errors == 1
+        assert r3.removed == 0
+        assert "NOPROP01" in err.getvalue()
+        assert pdf_out.read_bytes() == b"%PDF-1.4 solo v1"
+        state3 = json.loads(state_path.read_text(encoding="utf-8"))
+        assert "NOPROP01" in state3["entries"]
+
+        # Updating the zip contents without a .prop updates the PDF cleanly.
+        _chmod_tree(source, 0o700, 0o600)
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("Solo Attachment.pdf", b"%PDF-1.4 solo v2")
+        _chmod_tree(source, 0o555, 0o444)
+
+        r4 = sync_library(source, dest, state_path=state_path)
+        assert r4.updated == 1
+        assert r4.errors == 0
+        assert pdf_out.read_bytes() == b"%PDF-1.4 solo v2"
+    finally:
+        _chmod_tree(source, 0o700, 0o600)

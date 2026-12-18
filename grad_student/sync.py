@@ -163,10 +163,14 @@ def read_prop_info(prop_path: Path, zip_path: Path) -> PropInfo:
     """Read hash and mtime from a Zotero ``<KEY>.prop`` XML file.
 
     If ``<KEY>.prop`` is absent, falls back to hashing the zip file read-only.
-    Raises :class:`PropParseError` if ``<KEY>.prop`` exists but is malformed.
+    Raises :class:`PropParseError` if ``<KEY>.prop`` exists but is malformed, or
+    if hashing the zip fails.
     """
     if not prop_path.exists():
-        digest = _md5_file(zip_path)
+        try:
+            digest = _md5_file(zip_path)
+        except OSError as exc:
+            raise PropParseError(f"Failed to hash {zip_path.name}: {exc}") from exc
         return PropInfo(prop_hash=f"zip-md5:{digest}", mtime=None)
 
     try:
