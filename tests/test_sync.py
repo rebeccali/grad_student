@@ -142,7 +142,7 @@ def test_first_run_second_run_changed_hash_and_removal(tmp_path: Path) -> None:
         assert report1.non_pdf_zips == 1
         assert report1.errors == 0
 
-        pdf_out = dest / "Turing - Computing Machinery" / "Turing - Computing Machinery.pdf"
+        pdf_out = dest / "Computing Machinery" / "Computing Machinery.pdf"
         assert pdf_out.read_bytes() == b"%PDF-1.4 v1"
         assert (pdf_out.stat().st_mode & 0o777) == 0o644
         assert state_path.is_file()
@@ -319,8 +319,8 @@ def test_title_collision_and_sanitization(tmp_path: Path) -> None:
         assert report.copied == 3
         assert report.errors == 0
 
-        first = dest / "Shared Paper Title" / "Shared Paper Title.pdf"
-        second = dest / "shared paper title [BBBB2222]" / "shared paper title [BBBB2222].pdf"
+        first = dest / "Shared Paper Title (AAAA1111)" / "Shared Paper Title (AAAA1111).pdf"
+        second = dest / "shared paper title (BBBB2222)" / "shared paper title (BBBB2222).pdf"
         assert first.read_bytes() == b"%PDF-1"
         assert second.read_bytes() == b"%PDF-2"
 

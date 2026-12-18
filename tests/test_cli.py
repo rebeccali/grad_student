@@ -108,7 +108,7 @@ def test_cli_module_invocation_dry_run_and_real_sync(tmp_path: Path) -> None:
         )
         assert real.returncode == 0, real.stderr
         assert "copied: 1" in real.stdout
-        assert (dest / "Shannon - Information Theory" / "Shannon - Information Theory.pdf").is_file()
+        assert (dest / "Information Theory" / "Information Theory.pdf").is_file()
         assert (tmp_path / "reading" / ".grad_student" / "sync-state.json").is_file()
     finally:
         _chmod_tree(source, 0o700, 0o600)
@@ -144,7 +144,7 @@ def test_cli_allow_mass_delete_flag(tmp_path: Path) -> None:
         )
         assert code1 == 1
         assert "HOLD BACK CLI00001" in err1.getvalue()
-        assert (dest / "Shannon - Information Theory" / "Shannon - Information Theory.pdf").is_file()
+        assert (dest / "Information Theory" / "Information Theory.pdf").is_file()
 
         out2 = io.StringIO()
         code2 = main(
@@ -163,6 +163,6 @@ def test_cli_allow_mass_delete_flag(tmp_path: Path) -> None:
         )
         assert code2 == 0
         assert "removed: 1" in out2.getvalue()
-        assert not (dest / "Shannon - Information Theory" / "Shannon - Information Theory.pdf").exists()
+        assert not (dest / "Information Theory" / "Information Theory.pdf").exists()
     finally:
         _chmod_tree(source, 0o700, 0o600)

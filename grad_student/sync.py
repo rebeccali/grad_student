@@ -11,10 +11,21 @@ import tempfile
 import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TextIO, Tuple
 
+from .pdf_metadata import (
+    MetadataWriteError,
+    PaperMetadata,
+    format_authors_year,
+    is_pikepdf_available,
+    make_disambiguated_series,
+    normalize_series_key,
+    resolve_paper_metadata,
+    write_pdf_metadata,
+)
 from .safety import (
     SafetyError,
     assert_source_read_only,
@@ -51,16 +62,32 @@ class DecodedZipFilename:
 
 
 @dataclass
+class _CandidatePdf:
+    key: str
+    prop_info: PropInfo
+    old_entry: Optional[Dict[str, Any]]
+    pdf_info: zipfile.ZipInfo
+    decoded_filename: DecodedZipFilename
+    pdf_basename: str
+    source_pdf_sha256: str
+    zotero_meta: Optional[ZoteroMetadata]
+    zotero_looked_up: bool
+    base_meta: PaperMetadata
+
+
+@dataclass
 class SyncReport:
     copied: int = 0
     skipped: int = 0
     updated: int = 0
     removed: int = 0
+    duplicates: int = 0
     non_pdf_zips: int = 0
     errors: int = 0
     actions: List[str] = field(default_factory=list)
     error_messages: List[str] = field(default_factory=list)
     held_back: List[str] = field(default_factory=list)
+    duplicate_aliases: List[Tuple[str, str]] = field(default_factory=list)
 
     def format_summary(self, dry_run: bool = False) -> str:
         header = "Sync summary (dry run):" if dry_run else "Sync summary:"
@@ -70,6 +97,7 @@ class SyncReport:
             f"  skipped: {self.skipped}",
             f"  updated: {self.updated}",
             f"  removed: {self.removed}",
+            f"  duplicates: {self.duplicates}",
             f"  non-PDF zips: {self.non_pdf_zips}",
             f"  errors: {self.errors}",
         ]
@@ -201,6 +229,17 @@ def _md5_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _sha256_zip_member(zf: zipfile.ZipFile, member: zipfile.ZipInfo) -> str:
+    h = hashlib.sha256()
+    with zf.open(member, "r") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def find_primary_pdf(zf: zipfile.ZipFile) -> Optional[Tuple[zipfile.ZipInfo, DecodedZipFilename, str]]:
     """Find the primary PDF member inside an open read-only ZipFile.
 
@@ -326,12 +365,6 @@ def _pick_unique_folder(
         counter += 1
 
 
-def _strip_pdf_suffix(filename: str) -> str:
-    if filename.lower().endswith(".pdf"):
-        return filename[:-4]
-    return filename
-
-
 def _exceeds_mass_delete_limit(remove_count: int, tracked_count: int) -> bool:
     """Return True if *remove_count* exceeds min(10, 20% of tracked_count)."""
     if remove_count <= 0:
@@ -339,6 +372,159 @@ def _exceeds_mass_delete_limit(remove_count: int, tracked_count: int) -> bool:
     return (
         remove_count > MAX_REMOVALS_ABS
         or remove_count * MAX_REMOVALS_RATIO_DENOM > tracked_count
+    )
+
+
+def _promote_surviving_aliases(
+    old_entries: Dict[str, Dict[str, Any]],
+    current_key_set: set[str],
+) -> None:
+    """Promote a surviving alias when its canonical key disappears from source.
+
+    Mutates *old_entries* in place so the surviving alias inherits ownership of
+    the existing output copy on disk and no file is deleted while another key
+    still points to it.
+    """
+    for old_key in sorted(old_entries.keys()):
+        if old_key in current_key_set:
+            continue
+        old_entry = old_entries[old_key]
+        if old_entry.get("kind") != "pdf" or not old_entry.get("output_path"):
+            continue
+
+        surviving_aliases = sorted(
+            k
+            for k, entry in old_entries.items()
+            if k in current_key_set
+            and entry.get("kind") == "duplicate"
+            and entry.get("alias_of") == old_key
+        )
+        if not surviving_aliases:
+            continue
+
+        promoted_key = surviving_aliases[0]
+        promoted_old = dict(old_entries[promoted_key])
+        remaining_aliases = surviving_aliases[1:]
+
+        # Transfer ownership of the on-disk copy to promoted_key.
+        old_entries[promoted_key] = {
+            **old_entry,
+            "key": promoted_key,
+            "kind": "pdf",
+            "prop_hash": promoted_old.get("prop_hash"),
+            "prop_mtime": promoted_old.get("prop_mtime"),
+            "pdf_filename": promoted_old.get("pdf_filename") or old_entry.get("pdf_filename"),
+            "pdf_filename_encoding": promoted_old.get("pdf_filename_encoding")
+            or old_entry.get("pdf_filename_encoding"),
+            "pdf_filename_raw_hex": promoted_old.get("pdf_filename_raw_hex")
+            or old_entry.get("pdf_filename_raw_hex"),
+            "zotero_looked_up": bool(promoted_old.get("zotero_looked_up")),
+            "zotero": promoted_old.get("zotero"),
+            "aliases": remaining_aliases,
+        }
+        old_entries[promoted_key].pop("alias_of", None)
+
+        for alias_key in remaining_aliases:
+            updated_alias = dict(old_entries[alias_key])
+            updated_alias["alias_of"] = promoted_key
+            old_entries[alias_key] = updated_alias
+
+        # Mark the disappeared canonical key as relinquished so it won't delete the shared copy.
+        old_entries[old_key] = {
+            **old_entry,
+            "kind": "relinquished",
+        }
+
+
+def _assign_unique_series(
+    candidates: List[_CandidatePdf],
+    used_series: Dict[str, str],
+) -> Dict[str, PaperMetadata]:
+    """Resolve unique series names across *candidates* and already-reserved *used_series*.
+
+    When two distinct papers share a title, appends `` (Authors Year)``; if
+    still equal (or lacking authors/year), appends `` (<KEY>)``.
+    """
+    base_counts = Counter(
+        normalize_series_key(c.base_meta.title) for c in candidates
+    )
+
+    # For colliding titles, count how often each (Authors Year) candidate occurs.
+    ay_counts: Counter[str] = Counter()
+    for c in candidates:
+        base_norm = normalize_series_key(c.base_meta.title)
+        if base_norm in used_series or base_counts[base_norm] > 1:
+            ay = format_authors_year(c.base_meta.authors, c.base_meta.year)
+            if ay:
+                ay_series = make_disambiguated_series(
+                    c.base_meta.title,
+                    c.base_meta.authors,
+                    c.base_meta.year,
+                    c.key,
+                    include_key=False,
+                )
+                ay_counts[normalize_series_key(ay_series)] += 1
+
+    resolved: Dict[str, PaperMetadata] = {}
+    for c in candidates:
+        base_title = c.base_meta.title
+        base_norm = normalize_series_key(base_title)
+
+        if base_norm not in used_series and base_counts[base_norm] == 1:
+            chosen = base_title
+        else:
+            ay = format_authors_year(c.base_meta.authors, c.base_meta.year)
+            ay_series = (
+                make_disambiguated_series(
+                    base_title,
+                    c.base_meta.authors,
+                    c.base_meta.year,
+                    c.key,
+                    include_key=False,
+                )
+                if ay
+                else ""
+            )
+            ay_norm = normalize_series_key(ay_series) if ay_series else ""
+
+            if ay_series and ay_norm not in used_series and ay_counts[ay_norm] == 1:
+                chosen = ay_series
+            else:
+                chosen = make_disambiguated_series(
+                    base_title,
+                    c.base_meta.authors,
+                    c.base_meta.year,
+                    c.key,
+                    include_key=True,
+                )
+
+            # Final belt-and-suspenders uniqueness guard.
+            chosen_norm = normalize_series_key(chosen)
+            if chosen_norm in used_series:
+                counter = 2
+                while True:
+                    fallback_series = f"{chosen} ({counter})"
+                    if normalize_series_key(fallback_series) not in used_series:
+                        chosen = fallback_series
+                        break
+                    counter += 1
+
+        used_series[normalize_series_key(chosen)] = c.key
+        resolved[c.key] = PaperMetadata(
+            title=c.base_meta.title,
+            authors=list(c.base_meta.authors),
+            year=c.base_meta.year,
+            series=chosen,
+        )
+    return resolved
+
+
+def _metadata_matches_entry(entry: Dict[str, Any], meta: PaperMetadata) -> bool:
+    return (
+        entry.get("title") == meta.title
+        and entry.get("series") == meta.effective_series
+        and list(entry.get("authors") or []) == list(meta.authors)
+        and (entry.get("year") or None) == (meta.year or None)
     )
 
 
@@ -361,10 +547,17 @@ def sync_library(
     assert_source_read_only(source, dest=dest)
     assert_source_read_only(source, dest=resolved_state_path.parent)
 
+    pikepdf_available = is_pikepdf_available()
+    warned_no_pikepdf = False
+
     state = load_state(resolved_state_path)
-    old_entries: Dict[str, Dict[str, Any]] = dict(state.get("entries", {}))
+    old_entries: Dict[str, Dict[str, Any]] = {
+        k: dict(v) for k, v in state.get("entries", {}).items()
+    }
     new_entries: Dict[str, Dict[str, Any]] = {}
     used_folders: Dict[str, str] = {}
+    used_series: Dict[str, str] = {}
+    canonical_by_source_sha: Dict[str, str] = {}
     report = SyncReport()
 
     # Discover current <KEY>.zip attachments in source (top-level only).
@@ -375,7 +568,10 @@ def sync_library(
     )
     current_key_set = set(current_keys)
 
-    # 1. Remove outputs for keys whose zip has disappeared, with mass-deletion protection.
+    # 1. Promote surviving aliases before computing removals so shared copies are never deleted.
+    if current_keys:
+        _promote_surviving_aliases(old_entries, current_key_set)
+
     tracked_pdf_count = sum(
         1
         for entry in old_entries.values()
@@ -408,21 +604,33 @@ def sync_library(
             f"pass --allow-mass-delete to override)."
         )
 
+    def _reserve_existing_pdf(key: str, entry: Dict[str, Any]) -> None:
+        stored = str(entry.get("output_path") or "")
+        folder = str(entry.get("folder_name") or (Path(stored).parent.name if stored else ""))
+        if folder:
+            used_folders[folder.casefold()] = key
+        series_val = str(entry.get("series") or entry.get("title") or folder)
+        if series_val:
+            used_series[normalize_series_key(series_val)] = key
+        src_sha = entry.get("source_pdf_sha256")
+        if isinstance(src_sha, str) and src_sha:
+            canonical_by_source_sha.setdefault(src_sha, key)
+
     if hold_back_reason is not None:
         report.errors += 1
         report.error_messages.append(hold_back_reason)
         print(f"ERROR: {hold_back_reason}", file=stderr)
         for old_key in disappeared_keys:
             old_entry = old_entries[old_key]
+            if old_entry.get("kind") == "relinquished":
+                continue
             new_entries[old_key] = old_entry
             if old_entry.get("kind") == "pdf" and old_entry.get("output_path"):
                 stored_output = str(old_entry["output_path"])
                 held_msg = f"HOLD BACK {old_key}: {dest / stored_output}"
                 report.held_back.append(held_msg)
                 print(f"  {held_msg}", file=stderr)
-                old_folder = old_entry.get("folder_name") or Path(stored_output).parent.name
-                if old_folder:
-                    used_folders[str(old_folder).casefold()] = old_key
+                _reserve_existing_pdf(old_key, old_entry)
     else:
         for old_key, old_entry in pending_pdf_removals:
             stored_output = str(old_entry["output_path"])
@@ -439,11 +647,8 @@ def sync_library(
                 msg = f"ERROR [{old_key}]: {exc}"
                 report.error_messages.append(msg)
                 print(msg, file=stderr)
-                # Preserve entry so unsafe state isn't silently dropped.
                 new_entries[old_key] = old_entry
-                old_folder = old_entry.get("folder_name") or Path(stored_output).parent.name
-                if old_folder:
-                    used_folders[str(old_folder).casefold()] = old_key
+                _reserve_existing_pdf(old_key, old_entry)
                 continue
             if existed:
                 report.removed += 1
@@ -452,8 +657,9 @@ def sync_library(
                 if dry_run:
                     print(f"[dry-run] {action}", file=stdout)
 
-    # 2. Read prop hashes and identify unchanged entries so their folder names stay reserved.
+    # 2a. Read prop hashes and fast-skip unchanged non-PDF and canonical PDF entries.
     prop_infos: Dict[str, PropInfo] = {}
+    deferred_duplicates: List[str] = []
     to_process: List[str] = []
 
     for key in current_keys:
@@ -468,9 +674,8 @@ def sync_library(
             print(msg, file=stderr)
             if key in old_entries:
                 new_entries[key] = old_entries[key]
-                old_folder = old_entries[key].get("folder_name")
-                if old_entries[key].get("kind") == "pdf" and old_folder:
-                    used_folders[str(old_folder).casefold()] = key
+                if old_entries[key].get("kind") == "pdf":
+                    _reserve_existing_pdf(key, old_entries[key])
             continue
 
         prop_infos[key] = prop_info
@@ -482,24 +687,59 @@ def sync_library(
                 new_entries[key] = old_entry
                 continue
 
+            if old_entry.get("kind") == "duplicate":
+                deferred_duplicates.append(key)
+                continue
+
             if old_entry.get("kind") == "pdf" and old_entry.get("output_path"):
                 needs_zotero = zotero_client is not None and not old_entry.get("zotero_looked_up")
+                needs_metadata = pikepdf_available and not old_entry.get("metadata_attempted")
+                has_source_sha = bool(old_entry.get("source_pdf_sha256"))
+                has_series = bool(old_entry.get("series"))
                 try:
                     existing_target = resolve_output_path(dest, str(old_entry["output_path"]))
                     output_exists = existing_target.is_file()
                 except SafetyError:
                     output_exists = False
 
-                if output_exists and not needs_zotero:
+                if (
+                    output_exists
+                    and not needs_zotero
+                    and not needs_metadata
+                    and has_source_sha
+                    and has_series
+                ):
                     report.skipped += 1
-                    new_entries[key] = old_entry
-                    folder_name = str(old_entry.get("folder_name") or Path(str(old_entry["output_path"])).parent.name)
-                    used_folders[folder_name.casefold()] = key
+                    new_entries[key] = dict(old_entry)
+                    _reserve_existing_pdf(key, old_entry)
                     continue
 
         to_process.append(key)
 
-    # 3. Process new, updated, missing-output, or newly-enrichable keys.
+    # 2b. Fast-skip unchanged duplicate aliases whose canonical owner is still unchanged.
+    for key in deferred_duplicates:
+        old_entry = old_entries[key]
+        alias_of = str(old_entry.get("alias_of") or "")
+        canon = new_entries.get(alias_of)
+        if (
+            canon is not None
+            and canon.get("kind") == "pdf"
+            and canon.get("source_pdf_sha256")
+            and canon.get("source_pdf_sha256") == old_entry.get("source_pdf_sha256")
+        ):
+            report.duplicates += 1
+            report.duplicate_aliases.append((key, alias_of))
+            updated_dup = dict(old_entry)
+            updated_dup["output_path"] = canon.get("output_path")
+            new_entries[key] = updated_dup
+        else:
+            to_process.append(key)
+
+    to_process.sort()
+
+    # 3. Inspect zips in to_process, collapse byte-identical duplicates, and gather distinct PDFs.
+    candidates: List[_CandidatePdf] = []
+
     for key in to_process:
         zip_path = source / f"{key}.zip"
         prop_info = prop_infos[key]
@@ -510,7 +750,6 @@ def sync_library(
                 pdf_match = find_primary_pdf(zf)
                 if pdf_match is None:
                     report.non_pdf_zips += 1
-                    # If this key previously produced a PDF, clean up the stale copy.
                     if old_entry and old_entry.get("kind") == "pdf" and old_entry.get("output_path"):
                         existed = safe_remove_output(
                             dest,
@@ -534,7 +773,60 @@ def sync_library(
                     continue
 
                 pdf_info, decoded_filename, pdf_basename = pdf_match
-                fallback_title = _strip_pdf_suffix(pdf_basename)
+                source_pdf_sha256 = _sha256_zip_member(zf, pdf_info)
+
+                # Collapse byte-identical PDFs from different Zotero keys into aliases.
+                existing_canon_key = canonical_by_source_sha.get(source_pdf_sha256)
+                if existing_canon_key is not None and existing_canon_key != key:
+                    if old_entry and old_entry.get("kind") == "pdf" and old_entry.get("output_path"):
+                        canon_entry = new_entries.get(existing_canon_key)
+                        canon_output = canon_entry.get("output_path") if canon_entry else None
+                        if old_entry["output_path"] != canon_output:
+                            existed = safe_remove_output(
+                                dest,
+                                str(old_entry["output_path"]),
+                                expected_size=old_entry.get("output_size"),
+                                expected_sha256=old_entry.get("output_sha256"),
+                                dry_run=dry_run,
+                            )
+                            if existed:
+                                report.removed += 1
+                                rm_action = (
+                                    f"REMOVE (duplicate of {existing_canon_key}) "
+                                    f"{key}: {dest / old_entry['output_path']}"
+                                )
+                                report.actions.append(rm_action)
+                                if dry_run:
+                                    print(f"[dry-run] {rm_action}", file=stdout)
+
+                    report.duplicates += 1
+                    report.duplicate_aliases.append((key, existing_canon_key))
+                    dup_action = f"DUPLICATE {key}: alias of {existing_canon_key}"
+                    report.actions.append(dup_action)
+                    if dry_run:
+                        print(f"[dry-run] {dup_action}", file=stdout)
+
+                    new_entries[key] = {
+                        "key": key,
+                        "kind": "duplicate",
+                        "alias_of": existing_canon_key,
+                        "prop_hash": prop_info.prop_hash,
+                        "prop_mtime": prop_info.mtime,
+                        "source_pdf_sha256": source_pdf_sha256,
+                        "output_path": (
+                            new_entries[existing_canon_key].get("output_path")
+                            if existing_canon_key in new_entries
+                            else None
+                        ),
+                        "pdf_filename": decoded_filename.decoded,
+                        "pdf_filename_encoding": decoded_filename.encoding,
+                        "pdf_filename_raw_hex": decoded_filename.raw_bytes.hex(),
+                        "zotero_looked_up": bool(old_entry.get("zotero_looked_up")) if old_entry else False,
+                        "zotero": old_entry.get("zotero") if old_entry else None,
+                    }
+                    continue
+
+                canonical_by_source_sha[source_pdf_sha256] = key
 
                 zotero_meta: Optional[ZoteroMetadata] = None
                 zotero_looked_up = False
@@ -547,133 +839,34 @@ def sync_library(
                             f"WARNING [{key}]: Zotero API lookup failed, using PDF filename: {exc}",
                             file=stderr,
                         )
-                elif old_entry and old_entry.get("zotero"):
-                    # Keep cached metadata if hash changed? Re-derive without key if key is absent.
-                    zotero_meta = None
-
-                raw_title = (
-                    zotero_meta.title
-                    if (zotero_meta is not None and zotero_meta.title)
-                    else fallback_title
-                )
-                base_folder = sanitize_title(raw_title, fallback=key)
-                folder_name = _pick_unique_folder(base_folder, key, used_folders)
-                used_folders[folder_name.casefold()] = key
-
-                rel_output = f"{folder_name}/{folder_name}.pdf"
-                target_path = dest / folder_name / f"{folder_name}.pdf"
-
-                was_pdf = bool(old_entry and old_entry.get("kind") == "pdf")
-                old_rel_output = (
-                    str(old_entry["output_path"])
-                    if (was_pdf and old_entry and old_entry.get("output_path"))
-                    else None
-                )
-                old_size = old_entry.get("output_size") if old_entry else None
-                old_sha256 = old_entry.get("output_sha256") if old_entry else None
-                prop_unchanged = bool(
-                    was_pdf
-                    and old_entry is not None
-                    and old_entry.get("prop_hash") == prop_info.prop_hash
-                )
-
-                old_target: Optional[Path] = None
-                if old_rel_output:
-                    old_target = resolve_output_path(dest, old_rel_output)
-
-                output_size: Optional[int] = old_size
-                output_sha256: Optional[str] = old_sha256
-                moved_existing = False
-
-                if prop_unchanged and old_rel_output and old_target is not None and old_target.is_file():
-                    if old_rel_output != rel_output:
-                        safe_move_output(
-                            dest,
-                            old_rel_output,
-                            rel_output,
-                            expected_size=old_size,
-                            expected_sha256=old_sha256,
-                            dry_run=dry_run,
+                elif old_entry and old_entry.get("zotero") and old_entry.get("prop_hash") == prop_info.prop_hash:
+                    cached = old_entry["zotero"]
+                    if isinstance(cached, dict):
+                        zotero_meta = ZoteroMetadata(
+                            title=cached.get("title"),
+                            creators=list(cached.get("creators") or []),
+                            year=cached.get("year"),
+                            doi=cached.get("doi"),
+                            citekey=cached.get("citekey"),
+                            parent_key=cached.get("parent_key"),
                         )
-                        moved_existing = True
-                    else:
-                        # Content unchanged and target path unchanged; verify file still matches.
-                        verify_tracked_output(
-                            old_target,
-                            expected_size=old_size,
-                            expected_sha256=old_sha256,
-                        )
-                else:
-                    # Verify old superseded output before extracting a new copy so tampered
-                    # files error cleanly without leaving a duplicate behind.
-                    if old_rel_output and old_rel_output != rel_output and old_target is not None and old_target.exists():
-                        verify_tracked_output(
-                            old_target,
-                            expected_size=old_size,
-                            expected_sha256=old_sha256,
-                        )
+                        zotero_looked_up = bool(old_entry.get("zotero_looked_up"))
 
-                    if not dry_run:
-                        output_size, output_sha256 = _extract_pdf_atomically(zf, pdf_info, target_path)
-                        if old_rel_output and old_rel_output != rel_output and old_target is not None:
-                            same_file = (
-                                old_target.exists()
-                                and target_path.exists()
-                                and os.path.samefile(old_target, target_path)
-                            )
-                            if same_file:
-                                safe_move_output(
-                                    dest,
-                                    old_rel_output,
-                                    rel_output,
-                                    expected_size=output_size,
-                                    expected_sha256=output_sha256,
-                                    dry_run=False,
-                                )
-                            else:
-                                safe_remove_output(
-                                    dest,
-                                    old_rel_output,
-                                    expected_size=old_size,
-                                    expected_sha256=old_sha256,
-                                    dry_run=False,
-                                )
-
-                if was_pdf:
-                    report.updated += 1
-                    verb = "MOVE" if moved_existing else "UPDATE"
-                else:
-                    report.copied += 1
-                    verb = "COPY"
-
-                if moved_existing and old_rel_output:
-                    action = f"MOVE {key}: {dest / old_rel_output} -> {target_path}"
-                else:
-                    action = f"{verb} {key}: {target_path}"
-                report.actions.append(action)
-                if dry_run:
-                    print(f"[dry-run] {action}", file=stdout)
-                    if not moved_existing and old_rel_output and old_rel_output != rel_output:
-                        rm_action = f"REMOVE (superseded) {key}: {dest / old_rel_output}"
-                        report.actions.append(rm_action)
-                        print(f"[dry-run] {rm_action}", file=stdout)
-
-                new_entries[key] = {
-                    "key": key,
-                    "kind": "pdf",
-                    "prop_hash": prop_info.prop_hash,
-                    "prop_mtime": prop_info.mtime,
-                    "title": raw_title,
-                    "folder_name": folder_name,
-                    "output_path": rel_output,
-                    "output_size": output_size,
-                    "output_sha256": output_sha256,
-                    "pdf_filename": decoded_filename.decoded,
-                    "pdf_filename_encoding": decoded_filename.encoding,
-                    "pdf_filename_raw_hex": decoded_filename.raw_bytes.hex(),
-                    "zotero_looked_up": zotero_looked_up,
-                    "zotero": zotero_meta.to_dict() if zotero_meta is not None else None,
-                }
+                base_meta = resolve_paper_metadata(decoded_filename.decoded, zotero_meta)
+                candidates.append(
+                    _CandidatePdf(
+                        key=key,
+                        prop_info=prop_info,
+                        old_entry=old_entry,
+                        pdf_info=pdf_info,
+                        decoded_filename=decoded_filename,
+                        pdf_basename=pdf_basename,
+                        source_pdf_sha256=source_pdf_sha256,
+                        zotero_meta=zotero_meta,
+                        zotero_looked_up=zotero_looked_up,
+                        base_meta=base_meta,
+                    )
+                )
         except (zipfile.BadZipFile, OSError, SafetyError) as exc:
             report.errors += 1
             msg = f"ERROR [{key}]: {exc}"
@@ -681,9 +874,233 @@ def sync_library(
             print(msg, file=stderr)
             if old_entry is not None:
                 new_entries[key] = old_entry
-                old_folder = old_entry.get("folder_name")
-                if old_entry.get("kind") == "pdf" and old_folder:
-                    used_folders[str(old_folder).casefold()] = key
+                if old_entry.get("kind") == "pdf":
+                    _reserve_existing_pdf(key, old_entry)
+
+    # 4. Assign unique series names, write/move PDFs, and embed XMP + Info metadata.
+    resolved_metadata = _assign_unique_series(candidates, used_series)
+
+    for candidate in candidates:
+        key = candidate.key
+        zip_path = source / f"{key}.zip"
+        old_entry = candidate.old_entry
+        final_meta = resolved_metadata[key]
+        series_name = final_meta.effective_series
+
+        try:
+            base_folder = sanitize_title(series_name, fallback=key)
+            folder_name = _pick_unique_folder(base_folder, key, used_folders)
+            used_folders[folder_name.casefold()] = key
+
+            rel_output = f"{folder_name}/{folder_name}.pdf"
+            target_path = dest / folder_name / f"{folder_name}.pdf"
+
+            was_pdf = bool(old_entry and old_entry.get("kind") == "pdf")
+            old_rel_output = (
+                str(old_entry["output_path"])
+                if (was_pdf and old_entry and old_entry.get("output_path"))
+                else None
+            )
+            old_size = old_entry.get("output_size") if old_entry else None
+            old_sha256 = old_entry.get("output_sha256") if old_entry else None
+            prop_unchanged = bool(
+                was_pdf
+                and old_entry is not None
+                and old_entry.get("prop_hash") == candidate.prop_info.prop_hash
+            )
+
+            old_target: Optional[Path] = None
+            if old_rel_output:
+                old_target = resolve_output_path(dest, old_rel_output)
+
+            output_size: Optional[int] = old_size
+            output_sha256: Optional[str] = old_sha256
+            metadata_embedded = bool(old_entry.get("metadata_embedded")) if old_entry else False
+            metadata_attempted = bool(old_entry.get("metadata_attempted")) if old_entry else False
+            moved_existing = False
+            metadata_changed = not (
+                old_entry is not None and _metadata_matches_entry(old_entry, final_meta)
+            )
+
+            if prop_unchanged and old_rel_output and old_target is not None and old_target.is_file():
+                if old_rel_output != rel_output:
+                    safe_move_output(
+                        dest,
+                        old_rel_output,
+                        rel_output,
+                        expected_size=old_size,
+                        expected_sha256=old_sha256,
+                        dry_run=dry_run,
+                    )
+                    moved_existing = True
+                else:
+                    verify_tracked_output(
+                        old_target,
+                        expected_size=old_size,
+                        expected_sha256=old_sha256,
+                    )
+
+                needs_embed = (not metadata_attempted) or metadata_changed
+                if needs_embed:
+                    if not pikepdf_available:
+                        if not warned_no_pikepdf:
+                            print(
+                                "WARNING: pikepdf is not installed; skipping embedded PDF metadata.",
+                                file=stderr,
+                            )
+                            warned_no_pikepdf = True
+                        if metadata_changed:
+                            metadata_embedded = False
+                            metadata_attempted = False
+                    elif not dry_run:
+                        metadata_attempted = True
+                        try:
+                            meta_result = write_pdf_metadata(target_path, final_meta)
+                            if meta_result is not None:
+                                output_size, output_sha256 = meta_result
+                                metadata_embedded = True
+                        except MetadataWriteError as exc:
+                            print(f"WARNING [{key}]: {exc}", file=stderr)
+                            metadata_embedded = False
+            else:
+                if (
+                    old_rel_output
+                    and old_rel_output != rel_output
+                    and old_target is not None
+                    and old_target.exists()
+                ):
+                    verify_tracked_output(
+                        old_target,
+                        expected_size=old_size,
+                        expected_sha256=old_sha256,
+                    )
+
+                if not dry_run:
+                    with zipfile.ZipFile(zip_path, "r") as zf:
+                        output_size, output_sha256 = _extract_pdf_atomically(
+                            zf, candidate.pdf_info, target_path
+                        )
+                    if not pikepdf_available:
+                        if not warned_no_pikepdf:
+                            print(
+                                "WARNING: pikepdf is not installed; skipping embedded PDF metadata.",
+                                file=stderr,
+                            )
+                            warned_no_pikepdf = True
+                        metadata_embedded = False
+                        metadata_attempted = False
+                    else:
+                        metadata_attempted = True
+                        try:
+                            meta_result = write_pdf_metadata(target_path, final_meta)
+                            if meta_result is not None:
+                                output_size, output_sha256 = meta_result
+                                metadata_embedded = True
+                            else:
+                                metadata_embedded = False
+                        except MetadataWriteError as exc:
+                            print(f"WARNING [{key}]: {exc}", file=stderr)
+                            metadata_embedded = False
+
+                    if old_rel_output and old_rel_output != rel_output and old_target is not None:
+                        same_file = (
+                            old_target.exists()
+                            and target_path.exists()
+                            and os.path.samefile(old_target, target_path)
+                        )
+                        if same_file:
+                            safe_move_output(
+                                dest,
+                                old_rel_output,
+                                rel_output,
+                                expected_size=output_size,
+                                expected_sha256=output_sha256,
+                                dry_run=False,
+                            )
+                        else:
+                            safe_remove_output(
+                                dest,
+                                old_rel_output,
+                                expected_size=old_size,
+                                expected_sha256=old_sha256,
+                                dry_run=False,
+                            )
+                else:
+                    if not pikepdf_available and not warned_no_pikepdf:
+                        print(
+                            "WARNING: pikepdf is not installed; skipping embedded PDF metadata.",
+                            file=stderr,
+                        )
+                        warned_no_pikepdf = True
+
+            if was_pdf:
+                report.updated += 1
+                verb = "MOVE" if moved_existing else "UPDATE"
+            else:
+                report.copied += 1
+                verb = "COPY"
+
+            if moved_existing and old_rel_output:
+                action = f"MOVE {key}: {dest / old_rel_output} -> {target_path}"
+            else:
+                action = f"{verb} {key}: {target_path}"
+            report.actions.append(action)
+            if dry_run:
+                print(f"[dry-run] {action}", file=stdout)
+                if not moved_existing and old_rel_output and old_rel_output != rel_output:
+                    rm_action = f"REMOVE (superseded) {key}: {dest / old_rel_output}"
+                    report.actions.append(rm_action)
+                    print(f"[dry-run] {rm_action}", file=stdout)
+
+            new_entries[key] = {
+                "key": key,
+                "kind": "pdf",
+                "prop_hash": candidate.prop_info.prop_hash,
+                "prop_mtime": candidate.prop_info.mtime,
+                "source_pdf_sha256": candidate.source_pdf_sha256,
+                "title": final_meta.title,
+                "series": series_name,
+                "authors": list(final_meta.authors),
+                "year": final_meta.year,
+                "folder_name": folder_name,
+                "output_path": rel_output,
+                "output_size": output_size,
+                "output_sha256": output_sha256,
+                "metadata_embedded": metadata_embedded,
+                "metadata_attempted": metadata_attempted,
+                "aliases": [],
+                "pdf_filename": candidate.decoded_filename.decoded,
+                "pdf_filename_encoding": candidate.decoded_filename.encoding,
+                "pdf_filename_raw_hex": candidate.decoded_filename.raw_bytes.hex(),
+                "zotero_looked_up": candidate.zotero_looked_up,
+                "zotero": (
+                    candidate.zotero_meta.to_dict()
+                    if candidate.zotero_meta is not None
+                    else None
+                ),
+            }
+        except (zipfile.BadZipFile, OSError, SafetyError) as exc:
+            report.errors += 1
+            msg = f"ERROR [{key}]: {exc}"
+            report.error_messages.append(msg)
+            print(msg, file=stderr)
+            if old_entry is not None:
+                new_entries[key] = old_entry
+                if old_entry.get("kind") == "pdf":
+                    _reserve_existing_pdf(key, old_entry)
+
+    # 5. Reconcile alias lists and duplicate output paths.
+    aliases_by_canonical: Dict[str, List[str]] = defaultdict(list)
+    for dup_key, entry in new_entries.items():
+        if entry.get("kind") == "duplicate":
+            canon_key = str(entry.get("alias_of") or "")
+            if canon_key in new_entries and new_entries[canon_key].get("kind") == "pdf":
+                aliases_by_canonical[canon_key].append(dup_key)
+                entry["output_path"] = new_entries[canon_key].get("output_path")
+
+    for canon_key, entry in new_entries.items():
+        if entry.get("kind") == "pdf":
+            entry["aliases"] = sorted(aliases_by_canonical.get(canon_key, []))
 
     if not dry_run:
         save_state(
