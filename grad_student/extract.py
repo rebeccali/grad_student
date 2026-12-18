@@ -10,8 +10,12 @@ from .db import utc_now
 from .safety import resolve_output_path
 
 EXTRACTOR = "pymupdf-basic"
-VERSION = "2"
-CAPTION = re.compile(r"^((?:Figure|Fig\.|Table)\s+[A-Z]?\d+[a-z]?)\b", re.IGNORECASE)
+VERSION = "3"
+CAPTION = re.compile(
+    r"^((?:Figure|Fig\.?|Table)[ \t]+[A-Z]?\d+(?:\.\d+)?[a-z]?)"
+    r"[ \t]*(?:[:\-\u2013\u2014]|\.(?!\d)|\n|$)",
+    re.IGNORECASE,
+)
 LINE_HYPHEN = re.compile(r"(?<=[^\W\d_])(?:-|\u00ad)[ \t]*\n[ \t]*(?=[a-z])")
 
 
