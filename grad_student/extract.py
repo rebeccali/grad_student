@@ -100,14 +100,15 @@ def extract(db, root, force=False):
     import fitz  # Optional dependency, loaded only for extraction.
 
     work = db.execute("""
-        SELECT p.paper_id, p.pdf_path, p.pdf_sha256, r.finished_at
+        SELECT p.paper_id, p.pdf_path, p.pdf_sha256, r.finished_at, r.extractor
         FROM papers p LEFT JOIN extraction_runs r ON r.paper_id = p.paper_id
-        WHERE ? OR r.paper_id IS NULL OR r.pdf_sha256 != p.pdf_sha256
-                OR r.extractor_version != ?
+        WHERE (? OR r.paper_id IS NULL OR r.pdf_sha256 != p.pdf_sha256
+                 OR r.extractor != ? OR r.extractor_version != ?)
+          AND (? OR r.extractor IS NULL OR r.extractor = ?)
         ORDER BY p.paper_id
-    """, (force, VERSION)).fetchall()
+    """, (force, EXTRACTOR, VERSION, force, EXTRACTOR)).fetchall()
     counts = Counter()
-    for paper_id, pdf_path, digest, previous_run in work:
+    for paper_id, pdf_path, digest, previous_run, previous_extractor in work:
         started_at = utc_now()
         pages, figures, page_count, status, error = read_pdf(
             fitz, root, paper_id, pdf_path, digest
@@ -115,11 +116,11 @@ def extract(db, root, force=False):
         with db:
             db.execute("BEGIN IMMEDIATE")
             current = db.execute("""
-                SELECT p.pdf_path, p.pdf_sha256, r.finished_at
+                SELECT p.pdf_path, p.pdf_sha256, r.finished_at, r.extractor
                 FROM papers p LEFT JOIN extraction_runs r ON r.paper_id = p.paper_id
                 WHERE p.paper_id = ?
             """, (paper_id,)).fetchone()
-            if current is None or tuple(current) != (pdf_path, digest, previous_run):
+            if current is None or tuple(current) != (pdf_path, digest, previous_run, previous_extractor):
                 counts["superseded"] += 1
                 continue
             if status != "failed":

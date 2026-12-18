@@ -53,12 +53,13 @@ This is the contract between the **extractor** (the owner builds it) and the res
 
 ## What the extractor must do
 
-1. **Pick work.** Choose papers where there's no `extraction_runs` row, or where the row's `pdf_sha256` or `extractor_version` differs from now:
+1. **Pick work.** Choose papers where there's no `extraction_runs` row, or where the row's `pdf_sha256`, `extractor`, or `extractor_version` differs from now:
 
    ```sql
    SELECT p.paper_id, p.pdf_path, p.pdf_sha256
    FROM papers p LEFT JOIN extraction_runs r ON r.paper_id = p.paper_id
-   WHERE r.paper_id IS NULL OR r.pdf_sha256 != p.pdf_sha256 OR r.extractor_version != :version;
+   WHERE r.paper_id IS NULL OR r.pdf_sha256 != p.pdf_sha256
+      OR r.extractor != :extractor OR r.extractor_version != :version;
    ```
 
 2. **Extract outside any transaction.** Read the PDF and write the figure images to a temp folder first.
@@ -132,7 +133,7 @@ This is the contract between the **extractor** (the owner builds it) and the res
   - that every `figures.image_path` exists;
   - that each `ok` paper has exactly `page_count` pages;
   - that text is valid UTF-8 NFC.
-- A stand-in extractor (`pymupdf-basic`) ships with search, so search and `ask` can be built and tested before the real extractor exists. The real extractor replaces it by writing the same tables with a different `extractor` name.
+- A stand-in extractor (`pymupdf-basic`) ships with search, so search and `ask` can be built and tested before the real extractor exists. The real extractor replaces it by writing the same tables with a different `extractor` name. The stand-in leaves rows owned by a different extractor in place unless run with `--force`.
 
 ## Open questions
 
