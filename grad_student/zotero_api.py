@@ -10,7 +10,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
@@ -37,6 +37,7 @@ class ZoteroMetadata:
     doi: Optional[str] = None
     citekey: Optional[str] = None
     parent_key: Optional[str] = None
+    sort_creators: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -110,7 +111,7 @@ def parse_year(date_str: str, parsed_date: str = "") -> Optional[str]:
     return None
 
 
-def format_creators(creators: Any) -> List[str]:
+def format_creators(creators: Any, *, surname_first: bool = False) -> List[str]:
     """Format Zotero creator objects into clean display names."""
     if not isinstance(creators, list):
         return []
@@ -124,7 +125,9 @@ def format_creators(creators: Any) -> List[str]:
             continue
         first = (creator.get("firstName") or "").strip()
         last = (creator.get("lastName") or "").strip()
-        full = " ".join(part for part in (first, last) if part)
+        names = (last, first) if surname_first else (first, last)
+        separator = ", " if surname_first else " "
+        full = separator.join(part for part in names if part)
         if full:
             result.append(full)
     return result
@@ -158,6 +161,7 @@ def extract_metadata_from_item(
         doi=doi,
         citekey=citekey,
         parent_key=resolved_parent,
+        sort_creators=format_creators(data.get("creators"), surname_first=True),
     )
 
 
@@ -230,6 +234,7 @@ class ZoteroClient:
         self._monotonic = monotonic_fn
         self._backoff_until: float = 0.0
         self._item_cache: Dict[str, Optional[Dict[str, Any]]] = {}
+        self._batch_misses: set[str] = set()
 
     def _redact(self, message: str) -> str:
         if self._api_key and self._api_key in message:
@@ -352,6 +357,7 @@ class ZoteroClient:
             for key in chunk:
                 if key not in found_keys:
                     self._item_cache[key] = None
+                    self._batch_misses.add(key)
 
     def prefetch_attachments(
         self,
@@ -373,7 +379,10 @@ class ZoteroClient:
         if parent_keys:
             self.prefetch_items(parent_keys, batch_size=batch_size)
 
-    def get_item(self, item_key: str) -> Optional[Dict[str, Any]]:
+    def get_item(self, item_key: str, *, retry_batch_miss: bool = False) -> Optional[Dict[str, Any]]:
+        if retry_batch_miss and item_key in self._batch_misses:
+            self._batch_misses.remove(item_key)
+            self._item_cache.pop(item_key, None)
         if item_key in self._item_cache:
             return self._item_cache[item_key]
         user_id = self._ensure_user_id()
@@ -382,6 +391,60 @@ class ZoteroClient:
         payload = self._get_json(f"/users/{safe_user}/items/{safe_key}")
         self._item_cache[item_key] = payload
         return payload
+
+    def attachment_collection_keys(self, key: str) -> Optional[set[str]]:
+        attachment = self.get_item(key, retry_batch_miss=True)
+        if attachment is None:
+            return None
+        data = attachment.get("data") or {}
+        parent_key = data.get("parentItem")
+        if parent_key:
+            parent = self.get_item(parent_key, retry_batch_miss=True)
+            if parent is None:
+                return None
+            data = parent.get("data") or {}
+        keys = data.get("collections")
+        if isinstance(keys, list) and all(isinstance(key, str) for key in keys):
+            return set(keys)
+        return None
+
+    def collection_paths(self, keys: set[str]) -> Dict[str, str]:
+        if not keys:
+            return {}
+        user_id = urllib.parse.quote(self._ensure_user_id(), safe="")
+        collections = {}
+        limit = 100
+        start = 0
+        while True:
+            page = self._request_json(f"/users/{user_id}/collections?limit={limit}&start={start}")
+            if not isinstance(page, list):
+                raise ZoteroAPIError("Unexpected Zotero collections payload")
+            previous_count = len(collections)
+            for item in page:
+                if not isinstance(item, dict) or not isinstance(item.get("data"), dict):
+                    raise ZoteroAPIError("Unexpected Zotero collection payload")
+                data = item["data"]
+                key = item.get("key") or data.get("key")
+                if isinstance(key, str) and isinstance(data.get("name"), str):
+                    collections[key] = data
+            if len(page) < limit:
+                break
+            if len(collections) == previous_count:
+                raise ZoteroAPIError("Zotero collection pagination stopped advancing")
+            start += len(page)
+
+        paths = {}
+        for key in keys:
+            names, seen = [], set()
+            current = key
+            while current and current in collections and current not in seen:
+                seen.add(current)
+                data = collections[current]
+                names.append(data["name"])
+                current = data.get("parentCollection")
+            if not current:
+                paths[key] = "/".join(reversed(names))
+        return paths
 
     def lookup_attachment_metadata(self, attachment_key: str) -> Optional[ZoteroMetadata]:
         """Look up an attachment KEY and, if present, its parentItem metadata."""
@@ -401,12 +464,5 @@ class ZoteroClient:
         # Standalone attachment (no parentItem, or parent missing): use attachment metadata.
         meta = extract_metadata_from_item(attachment, parent_key=None)
         if meta.title and meta.title.lower().endswith(".pdf"):
-            meta = ZoteroMetadata(
-                title=meta.title[:-4].strip() or None,
-                creators=meta.creators,
-                year=meta.year,
-                doi=meta.doi,
-                citekey=meta.citekey,
-                parent_key=None,
-            )
+            meta = replace(meta, title=meta.title[:-4].strip() or None)
         return meta

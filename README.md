@@ -3,13 +3,13 @@
 Tools for organizing a personal research library built on Zotero:
 
 - **Sync:** pull PDFs out of a read-only Zotero WebDAV folder into one plain folder per paper.
-- **Extract:** full text and figures from each paper *(planned)*.
-- **Search:** query the papers by full text or with questions answered from the matching passages *(planned)*.
+- **Extract:** page text and figure or table captions from synced PDFs.
+- **Search:** local keyword matches with page citations.
 - **Export:** structured findings from the papers for tools built on top *(planned)*.
 
 ## Requirements
 
-- Python 3.9+ (standard library only for core `sync`; optional `pikepdf` enables embedded XMP/Info PDF metadata for Kavita).
+- Python 3.9+ with SQLite FTS5 (standard library only for core `sync`; optional `pikepdf` enables embedded XMP/Info PDF metadata for Kavita).
 
 ### Optional embedded PDF metadata (`pikepdf`)
 
@@ -41,6 +41,7 @@ python3 -m grad_student sync --source /path/to/zotero-webdav --dest ~/reading/pa
 
 - **Destination (`--dest`):** defaults to `~/reading/papers`, writing one folder per paper (`~/reading/papers/<Title>/<Title>.pdf`) so readers like Kavita group files cleanly. We use `~/reading/` instead of `~/library/` so nothing ever lands inside macOS's case-insensitive `~/Library/`.
 - **State file (`--state`):** defaults to `<dest>/../.grad_student/sync-state.json` (`~/reading/.grad_student/sync-state.json` for the default destination). Tracks each attachment key's `.prop` hash, output path, title, Better BibTeX `citekey`, raw zip filename bytes, and optional Zotero metadata.
+- **Search database:** sync also updates `<dest>/../grad_student.db` with one row per primary PDF. Paths in SQLite are relative to the database directory. Use a separate parent directory for each library.
 - **Better BibTeX citekeys (`--bib`):** defaults to `<dest>/../zotero_lib.bib` (`~/reading/zotero_lib.bib` for the default destination) when that file exists. Parses each entry's `file` field to map 8-character Zotero attachment keys (`storage/<KEY>/...`) to their Better BibTeX citekey, resolves duplicate aliases to whichever key has a citekey, stores `citekey` in `sync-state.json`, writes `dc:identifier` (`citekey:<key>`) into XMP when metadata is embedded, and reports paper citekey counts in the summary.
 - **BibTeX export checks:** sync keeps prior citekeys and warns if the export is missing, incomplete, or has fewer than 80% as many entries with attachment keys as the last accepted export. When different citekeys refer to the same attachment key, sync keeps its previous citekey if available and counts the conflict in the summary. Attachment keys involved in conflicts appear in the warning log.
 - **Read-only safety:** `sync` refuses to run with a non-zero exit if `--source` or any file inside it is writable by the current user, opens zips read-only, verifies output size/SHA-256 before removing any file, and never deletes anything outside `--dest`.
@@ -79,10 +80,31 @@ Install or update it on the laptop (idempotent):
 - Requires an explicit `user@host:/absolute/path` destination ending in `/reading/zotero_lib.bib`. The path accepts letters, digits, slashes, underscores, hyphens, and single dots.
 - Verify status with `launchctl print gui/$(id -u)/local.grad-student.bib-push` and check `tail -n 20 ~/Library/Logs/grad_student-bib-push.log`.
 
+## Local keyword search
+
+After syncing the library, install PyMuPDF in the reading venv and run the pipeline from the repository:
+
+```sh
+~/reading/.venv/bin/python -m pip install '.[extract]'
+~/reading/.venv/bin/grad_student extract
+~/reading/.venv/bin/grad_student index
+~/reading/.venv/bin/grad_student check-db
+~/reading/.venv/bin/grad_student search "sea ice" -n 10
+```
+
+These commands use `~/reading/grad_student.db` by default. Pass `--db PATH` for a library in another directory. Search requires all query terms and returns ranked passages with a PDF page number and a printed label when available. Add `--json` for structured results.
+
+With the Zotero API configured, sync refreshes collection memberships. Copy [scope.example.toml](scope.example.toml) to `~/.config/grad_student/scope.toml` and edit the double-quoted collection paths there. An exclusion covers a full collection path and descendants. A paper stays in scope if at least one membership is outside the exclusions. Unfiled papers are included by default.
+
+Search reports the number of papers in scope. Repeat `--collection PREFIX` to match any of the requested collections or their descendants within your scope. Use `--all` to ignore the private scope, including when selecting a collection excluded by default.
+
+Run `extract` and `index` again after syncing new PDFs. Use `extract --force` to retry failures or rebuild all extracted pages. The basic extractor reads text already present in the PDF and can capture text captions. Scanned pages may have empty text. `check-db` reports extraction coverage and exits nonzero on interface violations. The [extraction interface](docs/EXTRACTION_INTERFACE.md) defines the tables for replacement extractors.
+
 ## Running tests
 
 ```sh
-pytest
+python -m pip install '.[extract,metadata]' pytest
+python -m pytest
 ```
 
 This repo never contains papers, extracted text, secrets, or personal library paths; those stay on the machine that runs it.

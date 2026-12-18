@@ -12,9 +12,11 @@ dependencies = []
 
 [project.optional-dependencies]
 metadata = ["pikepdf>=9"]
+extract = ["PyMuPDF>=1.24"]
 
 [project.scripts]
 grad-student = "grad_student.cli:main"
+grad_student = "grad_student.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["grad_student*"]

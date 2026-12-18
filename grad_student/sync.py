@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, TextIO, Tuple
 
 from .bibtex import AttachmentCitekeys, IncompleteBibTeXError, read_attachment_citekeys
+from .db import DB_NAME
+from .papers import refresh_collections, write_papers
 from .pdf_metadata import (
     MetadataWriteError,
     PaperMetadata,
@@ -620,6 +622,13 @@ def sync_library(
     # Always enforce source read-only safety first (even on dry-run).
     assert_source_read_only(source, dest=dest)
     assert_source_read_only(source, dest=resolved_state_path.parent)
+    db_path = dest.resolve().parent / DB_NAME
+    if not dry_run:
+        assert_source_read_only(source, dest=db_path)
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            path = db_path.with_name(db_path.name + suffix)
+            if path.is_symlink() or (path.exists() and path.stat().st_nlink > 1):
+                raise SafetyError(f"Refusing to write a linked database file: {path}")
 
     pikepdf_available = is_pikepdf_available()
     warned_no_pikepdf = False
@@ -995,6 +1004,7 @@ def sync_library(
                     doi=cached.get("doi"),
                     citekey=cached.get("citekey"),
                     parent_key=cached.get("parent_key"),
+                    sort_creators=list(cached.get("sort_creators") or []),
                 )
                 zotero_looked_up = bool(old_entry.get("zotero_looked_up"))
 
@@ -1324,6 +1334,9 @@ def sync_library(
         if entry.get("kind") == "pdf":
             entry["aliases"] = sorted(aliases_by_canonical.get(canon_key, []))
             entry.setdefault("citekey", None)
+            cached_collections = old_entries.get(canon_key, {}).get("collections")
+            if cached_collections is not None:
+                entry.setdefault("collections", cached_collections)
             report.papers_total += 1
             if entry.get("citekey"):
                 report.papers_with_citekey += 1
@@ -1331,6 +1344,8 @@ def sync_library(
                 report.papers_without_citekey += 1
 
     if not dry_run:
+        if zotero_client is not None:
+            refresh_collections(zotero_client, new_entries, stderr)
         save_state(
             resolved_state_path,
             {
@@ -1339,5 +1354,6 @@ def sync_library(
                 "bib_mapped_entries": bib_mapped_entries,
             },
         )
+        write_papers(db_path, dest.resolve(), new_entries)
 
     return report

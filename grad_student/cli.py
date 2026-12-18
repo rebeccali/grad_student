@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import json
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Optional, Sequence, TextIO
 
+from .db import DEFAULT_DB, open_db
 from .safety import SafetyError
 from .sync import default_state_path, sync_library
 from .zotero_api import DEFAULT_ZOTERO_ENV_PATH, ZoteroClient, load_zotero_config
@@ -66,6 +69,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow removing more than 10 copies or 20%% of tracked copies in one run (still refuses if source has zero zips).",
     )
 
+    extract_parser = subparsers.add_parser("extract", help="Extract page text and captions.")
+    extract_parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+    extract_parser.add_argument("--force", action="store_true", help="Re-extract all papers.")
+
+    index_parser = subparsers.add_parser("index", help="Update the keyword index.")
+    index_parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+
+    search_parser = subparsers.add_parser("search", help="Find keyword matches with page citations.")
+    search_parser.add_argument("words")
+    search_parser.add_argument("-n", type=int, default=10, help="Maximum results (default: 10).")
+    search_parser.add_argument("--json", action="store_true", help="Print scope count and results as JSON.")
+    search_parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+    search_parser.add_argument("--collection", action="append", default=[], metavar="PREFIX",
+                               help="Restrict results to this collection or its descendants.")
+    search_parser.add_argument("--all", action="store_true", help="Ignore the configured scope.")
+
+    check_parser = subparsers.add_parser("check-db", help="Validate the extraction database.")
+    check_parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+
     return parser
 
 
@@ -103,12 +125,68 @@ def main(
                 out=stdout,
                 err=stderr,
             )
-        except (SafetyError, FileNotFoundError) as exc:
+        except (SafetyError, OSError, sqlite3.Error) as exc:
             print(f"Error: {exc}", file=stderr)
             return 2
 
         print(report.format_summary(dry_run=args.dry_run), file=stdout)
         return 0 if report.errors == 0 else 1
 
-    parser.error(f"Unknown command: {args.command}")
-    return 2
+    try:
+        db_path = args.db.expanduser().resolve()
+        with open_db(db_path) as db:
+            if args.command == "extract":
+                from .extract import extract
+
+                counts = extract(db, db_path.parent, args.force)
+                detail = ", ".join(f"{key}={counts[key]}" for key in (
+                    "ok", "partial", "failed", "superseded"
+                ))
+                print(f"Extracted {sum(counts.values()) - counts['superseded']} papers ({detail})",
+                      file=stdout)
+            elif args.command == "index":
+                from .search import index
+
+                indexed, total = index(db)
+                print(f"Indexed {indexed} papers ({total} passages total)", file=stdout)
+            elif args.command == "search":
+                from .scope import Scope, load_scope
+                from .search import scoped_count, search
+
+                if args.n < 1:
+                    parser.error("-n must be positive")
+                scope = Scope() if args.all else load_scope()
+                predicate, params = scope.predicate(args.collection)
+                db.execute("BEGIN")
+                in_scope = scoped_count(db, predicate, params)
+                results = search(db, args.words, args.n, predicate, params)
+                if args.json:
+                    print(json.dumps({"papers_in_scope": in_scope, "results": results},
+                                     ensure_ascii=False), file=stdout)
+                    return 0
+                print(f"Papers in scope: {in_scope}", file=stdout)
+                for hit in results:
+                    citation = hit["citekey"] or hit["paper_id"]
+                    page = f"p. {hit['page']}"
+                    if hit["label"] and hit["label"] != str(hit["page"]):
+                        page += f" (label {hit['label']})"
+                    year = f" ({hit['year']})" if hit["year"] is not None else ""
+                    print(f"{citation}, {page} | {hit['title']}{year}\n  {hit['snippet']}",
+                          file=stdout)
+            elif args.command == "check-db":
+                from .check_db import check
+
+                db.execute("BEGIN")
+                counts, issues = check(db, db_path.parent)
+                for name, count in counts.items():
+                    print(f"{name}: {count}", file=stdout)
+                for name, count in issues.items():
+                    print(f"{name}: {count}", file=stderr)
+                return 1 if issues else 0
+    except ImportError:
+        print("Error: extract requires PyMuPDF (install grad-student[extract]).", file=stderr)
+        return 2
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(f"Error: {exc}", file=stderr)
+        return 2
+    return 0
