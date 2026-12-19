@@ -7,6 +7,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -392,7 +393,8 @@ class ZoteroClient:
         self._item_cache[item_key] = payload
         return payload
 
-    def attachment_collection_keys(self, key: str) -> Optional[set[str]]:
+    def attachment_item_data(self, key: str) -> Optional[Mapping[str, Any]]:
+        """Read the attachment's parent item, using the existing batch cache."""
         attachment = self.get_item(key, retry_batch_miss=True)
         if attachment is None:
             return None
@@ -403,10 +405,7 @@ class ZoteroClient:
             if parent is None:
                 return None
             data = parent.get("data") or {}
-        keys = data.get("collections")
-        if isinstance(keys, list) and all(isinstance(key, str) for key in keys):
-            return set(keys)
-        return None
+        return data if isinstance(data, Mapping) else None
 
     def collection_paths(self, keys: set[str]) -> Dict[str, str]:
         if not keys:
@@ -443,7 +442,7 @@ class ZoteroClient:
                 names.append(data["name"])
                 current = data.get("parentCollection")
             if not current:
-                paths[key] = "/".join(reversed(names))
+                paths[key] = unicodedata.normalize("NFC", "/".join(reversed(names)))
         return paths
 
     def lookup_attachment_metadata(self, attachment_key: str) -> Optional[ZoteroMetadata]:

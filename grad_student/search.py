@@ -1,5 +1,7 @@
 """Build and query page-bounded full-text passages."""
 
+import hashlib
+import json
 import re
 import unicodedata
 from itertools import groupby
@@ -17,30 +19,12 @@ def windows(text):
             break
 
 
-def pending(db, paper_id=None):
-    sql = """
-        SELECT r.paper_id, r.finished_at
-        FROM extraction_runs r LEFT JOIN index_runs i USING (paper_id)
-        WHERE i.extraction_finished_at IS NOT r.finished_at
-    """
-    if paper_id is None:
-        return db.execute(sql + " ORDER BY r.paper_id").fetchall()
-    return db.execute(sql + " AND r.paper_id = ?", (paper_id,)).fetchone()
-
-
-def paper_passages(db, paper_id):
-    captions = db.execute("""
-        SELECT page, caption FROM figures
-        WHERE paper_id = ? AND caption IS NOT NULL
-        ORDER BY page, length(figure_id), figure_id
-    """, (paper_id,))
+def paper_passages(paper_id, pages, figures):
     captions_by_page = {
-        page: [caption for _, caption in group if caption.strip()]
-        for page, group in groupby(captions, key=lambda row: row["page"])
+        page: [caption for _, _, caption in group if caption.strip()]
+        for page, group in groupby(figures, key=lambda row: row["page"])
     }
-    texts_by_page = dict(db.execute(
-        "SELECT page, text FROM pages WHERE paper_id = ?", (paper_id,)
-    ))
+    texts_by_page = dict(pages)
     for page in sorted(texts_by_page.keys() | captions_by_page.keys()):
         ordinal = 0
         for passage in windows(texts_by_page.get(page, "")):
@@ -52,23 +36,55 @@ def paper_passages(db, paper_id):
 
 
 def index(db):
+    # Older version-1 databases used an extraction timestamp in this column.
+    # Existing values cannot match the new digests, so they rebuild once.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(index_runs)")}
+        if "extraction_finished_at" in columns:
+            db.execute("ALTER TABLE index_runs RENAME COLUMN extraction_finished_at TO source_digest")
+
+    candidates = db.execute("""
+        SELECT paper_id FROM extraction_runs
+        UNION SELECT paper_id FROM index_runs
+        UNION SELECT paper_id FROM passages
+    """).fetchall()
     indexed = 0
-    for paper_id, _ in pending(db):
+    for (paper_id,) in candidates:
         with db:
             db.execute("BEGIN IMMEDIATE")
-            current = pending(db, paper_id)
-            if current is None:
+            run = db.execute("""
+                SELECT pdf_sha256, extractor, extractor_version, finished_at
+                FROM extraction_runs WHERE paper_id = ?
+            """, (paper_id,)).fetchone()
+            if run is None:
+                db.execute("DELETE FROM passages WHERE paper_id = ?", (paper_id,))
+                db.execute("DELETE FROM index_runs WHERE paper_id = ?", (paper_id,))
+                continue
+            pages = db.execute("""
+                SELECT page, text FROM pages WHERE paper_id = ? ORDER BY page
+            """, (paper_id,)).fetchall()
+            figures = db.execute("""
+                SELECT figure_id, page, caption FROM figures
+                WHERE paper_id = ? AND caption IS NOT NULL
+                ORDER BY page, length(figure_id), figure_id
+            """, (paper_id,)).fetchall()
+            payload = (tuple(run), list(map(tuple, pages)), list(map(tuple, figures)))
+            digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode("utf-8")).hexdigest()
+            previous = db.execute(
+                "SELECT source_digest FROM index_runs WHERE paper_id = ?", (paper_id,)
+            ).fetchone()
+            if previous is not None and previous[0] == digest:
                 continue
             db.execute("DELETE FROM passages WHERE paper_id = ?", (paper_id,))
             db.executemany("""
                 INSERT INTO passages (paper_id, page, ordinal, kind, text)
                 VALUES (?, ?, ?, ?, ?)
-            """, paper_passages(db, paper_id))
+            """, paper_passages(paper_id, pages, figures))
             db.execute("""
-                INSERT INTO index_runs (paper_id, extraction_finished_at) VALUES (?, ?)
-                ON CONFLICT(paper_id) DO UPDATE SET
-                    extraction_finished_at = excluded.extraction_finished_at
-            """, current)
+                INSERT INTO index_runs (paper_id, source_digest) VALUES (?, ?)
+                ON CONFLICT(paper_id) DO UPDATE SET source_digest = excluded.source_digest
+            """, (paper_id, digest))
             indexed += 1
     return indexed, db.execute("SELECT count(*) FROM passages").fetchone()[0]
 

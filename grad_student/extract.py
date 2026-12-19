@@ -10,8 +10,12 @@ from .db import utc_now
 from .safety import resolve_output_path
 
 EXTRACTOR = "pymupdf-basic"
-VERSION = "2"
-CAPTION = re.compile(r"^((?:Figure|Fig\.|Table)\s+[A-Z]?\d+[a-z]?)\b", re.IGNORECASE)
+VERSION = "3"
+CAPTION = re.compile(
+    r"^((?:Figure|Fig\.?|Table)[ \t]+[A-Z]?\d+(?:\.\d+)?[a-z]?)"
+    r"[ \t]*(?:[:\-\u2013\u2014]|\.(?!\d)|\n|$)",
+    re.IGNORECASE,
+)
 LINE_HYPHEN = re.compile(r"(?<=[^\W\d_])(?:-|\u00ad)[ \t]*\n[ \t]*(?=[a-z])")
 
 
@@ -40,6 +44,7 @@ def read_page(page, paper_id, page_number):
         text = unicodedata.normalize("NFC", LINE_HYPHEN.sub("", block[4]).strip())
         if not text:
             continue
+        text.encode("utf-8")  # Fail the page before opening a SQLite transaction.
         caption = CAPTION.match(text)
         if caption:
             label = caption.group(1)
@@ -52,13 +57,14 @@ def read_page(page, paper_id, page_number):
         else:
             paragraphs.append(text)
     try:
-        label = page.get_label()
+        label = unicodedata.normalize("NFC", page.get_label() or "").strip() or None
+        if label is not None:
+            label.encode("utf-8")
     except (IndexError, RuntimeError, ValueError):
         # Damaged page-label metadata does not prevent extracting the page text.
         label = None
     return (
-        (paper_id, page_number, unicodedata.normalize("NFC", label) if label else None,
-         "\n\n".join(paragraphs)),
+        (paper_id, page_number, label, "\n\n".join(paragraphs)),
         figures,
     )
 
@@ -96,14 +102,15 @@ def extract(db, root, force=False):
     import fitz  # Optional dependency, loaded only for extraction.
 
     work = db.execute("""
-        SELECT p.paper_id, p.pdf_path, p.pdf_sha256, r.finished_at
+        SELECT p.paper_id, p.pdf_path, p.pdf_sha256, r.finished_at, r.extractor
         FROM papers p LEFT JOIN extraction_runs r ON r.paper_id = p.paper_id
-        WHERE ? OR r.paper_id IS NULL OR r.pdf_sha256 != p.pdf_sha256
-                OR r.extractor_version != ?
+        WHERE (? OR r.paper_id IS NULL OR r.pdf_sha256 != p.pdf_sha256
+                 OR r.extractor != ? OR r.extractor_version != ?)
+          AND (? OR r.extractor IS NULL OR r.extractor = ?)
         ORDER BY p.paper_id
-    """, (force, VERSION)).fetchall()
+    """, (force, EXTRACTOR, VERSION, force, EXTRACTOR)).fetchall()
     counts = Counter()
-    for paper_id, pdf_path, digest, previous_run in work:
+    for paper_id, pdf_path, digest, previous_run, previous_extractor in work:
         started_at = utc_now()
         pages, figures, page_count, status, error = read_pdf(
             fitz, root, paper_id, pdf_path, digest
@@ -111,11 +118,11 @@ def extract(db, root, force=False):
         with db:
             db.execute("BEGIN IMMEDIATE")
             current = db.execute("""
-                SELECT p.pdf_path, p.pdf_sha256, r.finished_at
+                SELECT p.pdf_path, p.pdf_sha256, r.finished_at, r.extractor
                 FROM papers p LEFT JOIN extraction_runs r ON r.paper_id = p.paper_id
                 WHERE p.paper_id = ?
             """, (paper_id,)).fetchone()
-            if current is None or tuple(current) != (pdf_path, digest, previous_run):
+            if current is None or tuple(current) != (pdf_path, digest, previous_run, previous_extractor):
                 counts["superseded"] += 1
                 continue
             if status != "failed":
