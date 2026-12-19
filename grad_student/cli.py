@@ -85,6 +85,18 @@ def build_parser() -> argparse.ArgumentParser:
                                help="Restrict results to this collection or its descendants.")
     search_parser.add_argument("--all", action="store_true", help="Ignore the configured scope.")
 
+    pages_parser = subparsers.add_parser("pages", help="Read up to 10 extracted PDF pages.")
+    pages_parser.add_argument("paper", metavar="PAPER_ID_OR_CITEKEY")
+    pages_parser.add_argument("range", metavar="PAGE[-PAGE]")
+    image_parser = subparsers.add_parser("page-image", help="Render one PDF page to PNG.")
+    image_parser.add_argument("paper", metavar="PAPER_ID_OR_CITEKEY")
+    image_parser.add_argument("page", type=int)
+    image_parser.add_argument("--quote")
+    image_parser.add_argument("--dpi", type=int, default=110)
+    for page_parser in (pages_parser, image_parser):
+        page_parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+        page_parser.add_argument("--json", action="store_true")
+
     check_parser = subparsers.add_parser("check-db", help="Validate the extraction database.")
     check_parser.add_argument("--db", type=Path, default=DEFAULT_DB)
 
@@ -135,6 +147,29 @@ def main(
     try:
         db_path = args.db.expanduser().resolve()
         with open_db(db_path) as db:
+            if args.command in ("pages", "page-image"):
+                from .page_access import image_json, read_pages, render_page, resolve_paper
+
+                db.execute("BEGIN")
+                paper = resolve_paper(db, args.paper)
+                if args.command == "pages":
+                    result = read_pages(db, paper, args.range)
+                    if not args.json:
+                        for page in result["pages"]:
+                            label = f" (label {page['label']})" if page["label"] else ""
+                            print(f"Page {page['page']}{label}\n{page['text']}", file=stdout)
+                        return 0
+                else:
+                    result, png = render_page(db_path.parent, paper, args.page, args.quote, args.dpi)
+                    if not args.json:
+                        stdout.buffer.write(png)
+                        if args.quote is not None:
+                            print("Quote found." if result["quote_found"] else "Quote not found.",
+                                  file=stderr)
+                        return 0
+                    result = image_json(result, png)
+                print(json.dumps(result, ensure_ascii=False), file=stdout)
+                return 0
             if args.command == "extract":
                 from .extract import extract
 
@@ -184,11 +219,11 @@ def main(
                     print(f"{name}: {count}", file=stderr)
                 return 1 if issues else 0
     except ModuleNotFoundError as exc:
-        if args.command != "extract" or exc.name != "fitz":
+        if args.command not in ("extract", "page-image") or exc.name != "fitz":
             raise
-        print("Error: extract requires PyMuPDF (install grad-student[extract]).", file=stderr)
+        print(f"Error: {args.command} requires PyMuPDF (install grad-student[extract]).", file=stderr)
         return 2
-    except (OSError, sqlite3.Error, ValueError) as exc:
+    except (OSError, sqlite3.Error, ValueError, SafetyError) as exc:
         print(f"Error: {exc}", file=stderr)
         return 2
     return 0
