@@ -8,6 +8,7 @@ import pytest
 
 from grad_student.cli import main
 from grad_student.db import open_db
+from grad_student.page_access import MAX_PNG_BYTES, MAX_RENDER_ATTEMPTS
 
 
 @pytest.fixture
@@ -90,3 +91,27 @@ def test_binary_stdout_keeps_status_on_stderr(library):
     ], capture_output=True, check=True)
     assert result.stdout.startswith(b"\x89PNG\r\n\x1a\n")
     assert result.stderr.splitlines()[-1] == b"Quote found."
+
+
+def test_image_stops_when_png_keeps_exceeding_limit(library, monkeypatch):
+    import fitz
+
+    calls = 0
+    oversized_png = b"x" * (MAX_PNG_BYTES + 1)
+
+    class OversizedPixmap:
+        def tobytes(self, output):
+            assert output == "png"
+            return oversized_png
+
+    def get_pixmap(page, *, matrix, alpha):
+        nonlocal calls
+        calls += 1
+        assert calls <= MAX_RENDER_ATTEMPTS
+        return OversizedPixmap()
+
+    monkeypatch.setattr(fitz.Page, "get_pixmap", get_pixmap)
+    code, error = invoke(library, "page-image", "ID000001", "1")
+    assert code == 2
+    assert "Could not render page 1 as a PNG within 1,000,000 bytes." in error
+    assert calls == MAX_RENDER_ATTEMPTS

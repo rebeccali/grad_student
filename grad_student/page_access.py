@@ -8,6 +8,7 @@ from .safety import resolve_output_path
 
 MAX_PAGES = 10
 MAX_PNG_BYTES = 1_000_000
+MAX_RENDER_ATTEMPTS = 8
 
 
 def resolve_paper(db, key):
@@ -87,12 +88,14 @@ def render_page(root, paper, number, quote, dpi):
 
         # Bound the raster allocation even for oversized PDF pages.
         scale = min(dpi / 72, 3000 / max(page.rect.width, page.rect.height))
-        while True:
+        for _ in range(MAX_RENDER_ATTEMPTS):
             pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
             png = pixmap.tobytes("png")
             if len(png) <= MAX_PNG_BYTES:
                 break
             scale *= min(0.85, math.sqrt(MAX_PNG_BYTES / len(png)))
+        else:
+            raise ValueError(f"Could not render page {number} as a PNG within {MAX_PNG_BYTES:,} bytes.")
 
         result = {
             "paper_id": paper["paper_id"],
