@@ -100,11 +100,77 @@ Search reports the number of papers in scope. Repeat `--collection PREFIX` to ma
 
 Run `extract` and `index` again after syncing new PDFs. Use `extract --force` to retry failures or rebuild all extracted pages. The basic extractor reads text already present in the PDF and can capture text captions. Scanned pages may have empty text. `check-db` reports extraction coverage and exits nonzero on interface violations. The [extraction interface](docs/EXTRACTION_INTERFACE.md) defines the tables for replacement extractors.
 
+## Read and render PDF pages
+
+```sh
+grad_student pages example2026 3-5
+grad_student page-image example2026 3 --quote "a phrase from the page" > page.png
+```
+
+Both commands accept a paper ID or a case-insensitive citekey and use 1-based
+PDF page numbers. `pages` reads up to 10 extracted pages per call and includes
+page labels when available. `page-image` renders the synced PDF at 110 DPI by
+default and reduces resolution as needed to fit within 1 MB. It tries the whole
+quote, then its first eight words, and reports a hit or miss on stderr. Use
+`--json` for page metadata and a base64 PNG.
+
+## MCP for Claude Desktop, Codex, and Antigravity
+
+The laptop server runs over stdio and calls `grad_student` over SSH. It offers
+`search`, `pages`, and `show_page` with citations such as `[@example2026, p. 3]`.
+`show_page` returns a PNG image block and quote status. See the [app plan](docs/PLAN-app.md)
+for the viewer milestones.
+
+Install the Python CLI with the `extract` extra on the server that holds the
+synced library. Verify its SSH host key and confirm the laptop can run the CLI
+over noninteractive SSH. Install the laptop package with Node.js 22 or newer.
+
+```sh
+npm --prefix mcp ci
+```
+
+Set `GRAD_STUDENT_SSH_TARGET` to the server user and host. Set
+`GRAD_STUDENT_REMOTE_CLI` to the absolute path of the executable if
+`grad_student` is outside the server's noninteractive PATH.
+
+For Codex, add this to `~/.codex/config.toml`. [Codex MCP documentation](https://developers.openai.com/codex/mcp)
+
+```toml
+[mcp_servers.grad-student]
+command = "/absolute/path/to/node"
+args = ["/absolute/path/to/grad_student/mcp/server.mjs"]
+
+[mcp_servers.grad-student.env]
+GRAD_STUDENT_SSH_TARGET = "server-user@library-host.example"
+GRAD_STUDENT_REMOTE_CLI = "/absolute/path/to/venv/bin/grad_student"
+```
+
+For Antigravity (`agy`), merge this entry into the workspace's
+`.agents/mcp_config.json`. Claude Desktop uses the same `mcpServers` shape
+in its local configuration. [Antigravity MCP documentation](https://antigravity.google/docs/mcp/)
+
+```json
+{
+  "mcpServers": {
+    "grad-student": {
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/grad_student/mcp/server.mjs"],
+      "env": {
+        "GRAD_STUDENT_SSH_TARGET": "server-user@library-host.example",
+        "GRAD_STUDENT_REMOTE_CLI": "/absolute/path/to/venv/bin/grad_student"
+      }
+    }
+  }
+}
+```
+
 ## Running tests
 
 ```sh
 python -m pip install '.[extract,metadata]' pytest
 python -m pytest
+npm --prefix mcp ci
+npm --prefix mcp test
 ```
 
 This repo never contains papers, extracted text, secrets, or personal library paths; those stay on the machine that runs it.
