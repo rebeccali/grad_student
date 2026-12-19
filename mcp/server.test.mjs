@@ -64,6 +64,18 @@ test("registers three tools and passes exact arguments over SSH", async (t) => {
   assert.equal(calls, 3);
 });
 
+test("advertises library routing and ask-first rule", async (t) => {
+  const client = await setup(t, async () => ({ stdout: "{}" }));
+  const instructions = client.getInstructions();
+  const tools = (await client.listTools()).tools;
+  assert.ok(instructions.includes("Rebecca's own paper library"));
+  assert.match(instructions, /ask one short question first/);
+  for (const tool of tools) {
+    assert.match(tool.description, /Rebecca's own paper library/);
+    assert.match(tool.description, /after she picks the library when asked/);
+  }
+});
+
 for (const [name, error, message] of [
   ["timeout", { killed: true }, /timed out after 10 seconds/],
   ["offline", { code: 255, stderr: "Connection refused\n" }, /SSH could not connect.*Connection refused/],
