@@ -102,7 +102,7 @@ export function createServer(callCli) {
   });
 
   tool("pages", "Read Rebecca's own paper library: up to 10 extracted PDF pages. Use only when she asks about her library, or after she picks the library when asked. Page numbers are 1-based.", {
-    paper: nonempty,
+    paper: nonempty.describe("Paper ID or citekey"),
     from: positive,
     to: positive.optional().describe("Inclusive last page. Omit for one page."),
   }, async ({ paper, from, to }) => {
@@ -112,8 +112,8 @@ export function createServer(callCli) {
       `${citation(result, page.page)}${pageLabel(page)}\n${page.text || "(No extracted text.)"}`).join("\n\n"))];
   });
 
-  tool("show_page", "Read Rebecca's own paper library: show a PDF page as an image and optionally box a quote. Use only when she asks about her library, or after she picks the library when asked.", {
-    paper: nonempty,
+  tool("show_page", "Read Rebecca's own paper library: show a PDF page as an image and optionally box a quote. Use only when she asks about her library, or after she picks the library when asked. Page numbers are 1-based.", {
+    paper: nonempty.describe("Paper ID or citekey"),
     page: positive,
     quote: nonempty.optional(),
   }, async ({ paper, page, quote }) => {
