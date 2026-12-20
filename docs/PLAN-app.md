@@ -42,6 +42,10 @@ Claude Desktop (laptop) ──stdio──► grad-student-mcp (laptop, thin) ─
 | M2 | Viewer: one HTML MCP App with the result list, the answer table and the page image | Gemini neon (UI), after static mockup approval | 2–3 h | Clicking a citation in the table shows the page with the quote boxed. |
 | M3 | Add `retrieve` and `check_quotes` as phases B and C land; ship the `ask` prompt | follows phases B and C | 1 h | The phase C victory test passes from Claude Desktop. |
 
+- **Routing:** Use these tools only when Rebecca asks about her own paper library, including "my library," "my papers," "in Zotero," "using my paper library," "grad student," or a paper she has.
+- If she specifies the web, online, or the internet, do not use these tools; if unclear, ask whether to search her library, the web, or both.
+- Claude Desktop's own web search covers the web side.
+
 - M0 and M1 can start once phase A (PR #4) is merged. M1 replaces phase C's `gs` wrapper.
 - Every step is a separate PR, reviewed by the other model family.
 

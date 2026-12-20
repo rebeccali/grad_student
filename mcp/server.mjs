@@ -72,7 +72,7 @@ function pageLabel(page) {
 }
 
 export function createServer(callCli) {
-  const server = new McpServer({ name: "grad-student", version: "0.1.0" });
+  const server = new McpServer({ name: "grad-student", version: "0.1.0" }, { instructions: "These tools search Rebecca's own paper library: her Zotero papers on the Mac mini, not the web. Use them when she says \"my library\", \"my papers\", \"in Zotero\", \"using my paper library\", \"grad student\", or names a paper she has. If she says \"on the web\", \"online\", or \"the internet\", do not use these tools. If a research question gives no hint, ask one short question first: search her library, the web, or both?" });
   function tool(name, description, inputSchema, handler) {
     server.registerTool(name, {
       description, inputSchema, annotations: { readOnlyHint: true },
@@ -85,7 +85,7 @@ export function createServer(callCli) {
     });
   }
 
-  tool("search", "Find keyword passages with Obsidian citations in the paper library.", {
+  tool("search", "Search Rebecca's own paper library for keyword passages with citations. Use only when she asks about her library, or after she picks the library when asked.", {
     words: nonempty,
     n: positive.default(10),
     collection: nonempty.optional(),
@@ -101,8 +101,8 @@ export function createServer(callCli) {
       + (hits.length ? "" : "\nNo matches."))];
   });
 
-  tool("pages", "Read up to 10 extracted PDF pages by paper ID or citekey. Page numbers are 1-based.", {
-    paper: nonempty,
+  tool("pages", "Read Rebecca's own paper library: up to 10 extracted PDF pages. Use only when she asks about her library, or after she picks the library when asked. Page numbers are 1-based.", {
+    paper: nonempty.describe("Paper ID or citekey"),
     from: positive,
     to: positive.optional().describe("Inclusive last page. Omit for one page."),
   }, async ({ paper, from, to }) => {
@@ -112,8 +112,8 @@ export function createServer(callCli) {
       `${citation(result, page.page)}${pageLabel(page)}\n${page.text || "(No extracted text.)"}`).join("\n\n"))];
   });
 
-  tool("show_page", "Show a PDF page as a PNG and optionally box a quote on it. Page numbers are 1-based.", {
-    paper: nonempty,
+  tool("show_page", "Read Rebecca's own paper library: show a PDF page as an image and optionally box a quote. Use only when she asks about her library, or after she picks the library when asked. Page numbers are 1-based.", {
+    paper: nonempty.describe("Paper ID or citekey"),
     page: positive,
     quote: nonempty.optional(),
   }, async ({ paper, page, quote }) => {
